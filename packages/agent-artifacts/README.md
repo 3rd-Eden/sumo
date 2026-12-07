@@ -69,6 +69,23 @@ export class ClaudeArtifacts extends Acquirer {
 - **`entry`** — which parser entry point feeds on-disk records: `.file()` for Claude/Codex/Cursor,
   `.stream()` for OpenCode (its parser is `file:false`; an export is replayed SSE-shaped records).
 
+### Agent Client Protocol captures
+
+```js
+import { readFile } from 'node:fs/promises';
+import { AcpArtifacts } from 'sumo/agent-artifacts';
+
+const text = await readFile(transcriptPath, 'utf8');
+const result = await new AcpArtifacts('cursor').import(text, { db, sessionId });
+```
+
+Supply the producing harness id and, when available, the correlated Sumo session id. ACP imports
+use the usual artifact ingestion and dedupe path. Each JSON-RPC envelope is retained through the
+daemon raw store, and each tool observation becomes one `session.tool` event. Both carry the capture
+digest and source line metadata. Malformed input returns `SUMO_INVALID_TRANSCRIPT` before any
+events are appended. ACP imports report `transcriptComplete: false` because protocol captures
+cannot establish that the harness exposed every action. This entry point imports saved captures.
+
 ### Correlation — `correlate(db, { harness, transcriptPath, signals })`
 
 For Sumo-spawned sessions, the native-to-Sumo mapping is a **recorded fact** on the session document

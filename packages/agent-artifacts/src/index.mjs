@@ -13,6 +13,7 @@
  */
 
 export { Artifacts } from './base/Artifacts.mjs';
+export { AcpArtifacts } from './acp.mjs';
 export { ok, fail, isResult, CAP_UNSUPPORTED, AMBIGUOUS, Correlation, AcquireSummary, ArtifactRef } from './base/schema.mjs';
 export { correlate } from './correlate.mjs';
 export { plan, parse } from './plan.mjs';

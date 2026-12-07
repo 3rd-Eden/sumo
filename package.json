@@ -78,6 +78,7 @@
     "./plugin": "./packages/plugin/src/index.mjs",
     "./session": "./packages/session/src/index.mjs",
     "./transcript": "./packages/transcript/src/index.mjs",
+    "./transcript/acp": "./packages/transcript/src/acp.mjs",
     "./util": "./packages/util/src/index.mjs",
     "./util/testing": "./packages/util/src/testing.mjs",
     "./work": "./packages/work/src/index.mjs",
