@@ -14,6 +14,30 @@ Imported as `sumo/transcript`.
 > the event hub is `sumo/db`. There is **no** public `sumo.transcript()` verb; the registry is
 > composed by the harness adapter.
 
+## Agent Client Protocol captures
+
+`sumo/transcript/acp` reads finite ACP JSONL captures across harnesses:
+
+```js
+import { decodeTranscript, callsFromEvents, modelFromSessionResult } from 'sumo/transcript/acp';
+
+const { events, truncated } = decodeTranscript(text);
+const calls = callsFromEvents(events);
+```
+
+- `decodeTranscript` preserves each JSON-RPC envelope with its one-based physical line number,
+  including unknown methods and fields. It throws with the line number on invalid JSON or an
+  invalid envelope. `allowTruncatedTail: true` tolerates one final nonblank line that cannot be
+  parsed as JSON and returns `truncated: true`. Use strict decoding for completed imports.
+- `callsFromEvents` assembles incremental tool updates by native session and tool call id. It
+  reports the first line, all contributing lines, and the final reported state of each call.
+  Filesystem requests are correlated with replies by JSON-RPC id. Concurrent requests sharing an
+  id remain unresolved if the capture has no direction information to disambiguate their replies.
+- `modelFromSessionResult(result)` reads the model selection, with a fallback to the legacy
+  model list. `modelFromConfigOptions(options)` reads the selection from config options directly.
+
+To persist a capture under its producing harness, use [`AcpArtifacts`](../agent-artifacts#agent-client-protocol-captures).
+
 ---
 
 ## The contract

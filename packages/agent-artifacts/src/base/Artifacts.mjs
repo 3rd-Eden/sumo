@@ -34,6 +34,7 @@ import { tail } from '../tail.mjs';
  * @typedef {{ db: ArtifactDb, sessionId?: string }} ImportContext
  * @typedef {{ db: ArtifactDb, sessionId?: string, signal?: AbortSignal, fromStart?: boolean, startOffset?: number, onProgress?: (offset: number) => void|Promise<void> }} TailContext
  * @typedef {{ db: ArtifactDb, sessionId?: string }} IngestContext
+ * @typedef {{ id?: string, ext?: Record<string, unknown> }} ImportProvenance
  * @typedef {{ type: string, payload?: Record<string, unknown>, ext?: Record<string, unknown>, id?: string, sessionId?: string, ts?: number }} ParserEventLike
  * @typedef {Iterable<NormalizedEventInput> | import('./schema.mjs').Result} ParserOutput
  * @typedef {{ transcriptPath?: string, records?: Record<string, unknown>[] }} SignalContext
@@ -44,9 +45,10 @@ import { tail } from '../tail.mjs';
  *
  * @access public
  * @class
+ * @template [T=Array<unknown>]
  */
 export class Artifacts {
- /** @type {string} the harness id; MUST match a `sumo/transcript` parser key. */
+ /** @type {string} The harness id; native formats use a matching `sumo/transcript` parser key. */
  id = '';
 
  /** @type {{ tail: boolean, import: boolean }} which acquisition modes this harness supports. */
@@ -120,14 +122,26 @@ export class Artifacts {
  * normalized events to the daemon (source `'transcript'`), and emit one `transcript.ingested`.
  *
  * @access public
- * @param {Array<unknown>} records - already-decoded on-disk records (the caller `JSON.parse`d lines).
+ * @param {T} records - Capture in the format accepted by this importer.
  * @param {ImportContext} ctx - Daemon client and correlated session id.
  * @returns {Promise<import('./schema.mjs').Result>} Promise that resolves with the shared Result returned by `import`.
  */
  async import(records, { db, sessionId } = /** @type {ImportContext} */ ({})) {
  if (!this.can.import) return fail(CAP_UNSUPPORTED, `${this.id}: import unsupported`);
- const count = await this.#ingest(/** @type {Array<Record<string, unknown>>} */ (/** @type {unknown} */ (records)), { db, sessionId });
- await db.append(this.#artifactEvent('transcript.ingested', { count }, sessionId));
+ return this.importEvents(this.#parse(/** @type {Array<Record<string, unknown>>} */ (/** @type {unknown} */ (records))), { db, sessionId });
+ }
+
+ /**
+ * Persist parsed events and emit the shared import summary.
+ * @access protected
+ * @param {Iterable<NormalizedEventInput>} events - Events from a transcript parser.
+ * @param {ImportContext} ctx - Daemon client and correlated session id.
+ * @param {ImportProvenance} [provenance] - Stable capture identity and metadata, when available.
+ * @returns {Promise<import('./schema.mjs').Result>} Completed import and event count.
+ */
+ async importEvents(events, { db, sessionId }, provenance) {
+ const count = await this.#ingest(events, { db, sessionId });
+ await db.append(this.#artifactEvent('transcript.ingested', { count }, sessionId, provenance));
  return ok(AcquireSummary.parse({ harness: this.id, sessionId, count, transcriptComplete: this.transcriptComplete !== false }));
  }
 
@@ -170,7 +184,7 @@ export class Artifacts {
  function enqueueIngest(record) {
  ingestTail = ingestTail
  .catch(() => {})
- .then(() => self.#ingest([record], { db, sessionId }))
+ .then(() => self.#ingest(self.#parse([record]), { db, sessionId }))
  .then(() => {});
  return ingestTail;
  }
@@ -194,27 +208,34 @@ export class Artifacts {
  // ── Internals ────────────────────────────────────────────────────────────────────────────────
 
  /**
- * Parse + append every record's events; returns the count appended.
- *
- * @access public
- * @param {Array<Record<string, unknown>>} records - Records supplied to `ingest`.
- * @param {IngestContext} opts - Persistence context used while ingesting records.
- * @returns {Promise<number>} Count of normalized events appended to the daemon.
+ * Delegate native records to the harness parser, retaining malformed tail lines.
+ * @access private
+ * @param {Array<Record<string, unknown>>} records - Native source records.
+ * @returns {IterableIterator<NormalizedEventInput>} Parsed events in source order.
  */
- async #ingest(records, { db, sessionId }) {
- let count = 0;
+ *#parse(records) {
  for (const record of records) {
  if (typeof record.__sumoMalformedJsonl === 'string') {
- await db.append(this.#toInput(raw('session', 'malformed-jsonl', { line: record.__sumoMalformedJsonl }), sessionId));
- count++;
+ yield raw('session', 'malformed-jsonl', { line: record.__sumoMalformedJsonl });
  continue;
  }
  const out = /** @type {ParserOutput} */ (this.parser[this.entry](record));
- if (isResult(out)) continue; // capability gap (shouldn't happen — entry derives from can)
- for (const evt of /** @type {Iterable<NormalizedEventInput>} */ (out)) {
+ if (!isResult(out)) yield* /** @type {Iterable<NormalizedEventInput>} */ (out);
+ }
+ }
+
+ /**
+ * Append parser output to the daemon.
+ * @access private
+ * @param {Iterable<NormalizedEventInput>} events - Events from a transcript parser.
+ * @param {IngestContext} opts - Persistence context used while ingesting records.
+ * @returns {Promise<number>} Count of events appended to the daemon.
+ */
+ async #ingest(events, { db, sessionId }) {
+ let count = 0;
+ for (const evt of events) {
  await db.append(this.#toInput(evt, sessionId));
  count++;
- }
  }
  return count;
  }
@@ -247,12 +268,13 @@ export class Artifacts {
  * @param {string} type - Event name or type handled by `artifactEvent`.
  * @param {Record<string, unknown>} payload - Payload consumed by `artifactEvent`.
  * @param {string|undefined} sessionId - Optional correlated Sumo session id for the artifact event.
+ * @param {ImportProvenance} [provenance] - Source identity and metadata for this summary.
  * @returns {Record<string, unknown>} Daemon append input for the synthesized artifact event.
  */
- #artifactEvent(type, payload, sessionId) {
- const evt = withDefined({ type, payload }, { sessionId });
+ #artifactEvent(type, payload, sessionId, { id, ext = {} } = {}) {
+ const evt = withDefined({ type, payload }, { sessionId, id });
  return withDefined({
- dedupe: forEvent(evt, { sessionId, position: this.#pos++ }), type, payload, ext: {}, source: 'transcript', adapter: this.id
+ dedupe: forEvent(evt, { sessionId, position: this.#pos++ }), type, payload, ext, source: 'transcript', adapter: this.id
  }, { sessionId });
  }
 }

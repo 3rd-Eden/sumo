@@ -18,6 +18,7 @@
 export { Parser, ok, fail, isResult, CAP_UNSUPPORTED } from './base/Parser.mjs';
 export { EventSchema, TYPES } from './base/schema.mjs';
 export { raw } from './base/helpers.mjs';
+export { normalizeAcp } from './normalize-acp.mjs';
 
 import { ClaudeTranscript } from './adapters/claude-code/index.mjs';
 import { CodexTranscript } from './adapters/codex/index.mjs';
