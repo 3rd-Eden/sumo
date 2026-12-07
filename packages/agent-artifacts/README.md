@@ -81,8 +81,8 @@ const result = await new AcpArtifacts('cursor').import(text, { db, sessionId });
 
 Supply the producing harness id and, when available, the correlated Sumo session id. ACP imports
 use the usual artifact ingestion and dedupe path. Each JSON-RPC envelope is retained through the
-daemon raw store, and each tool observation becomes one `session.tool` event. Both carry the capture
-digest and source line metadata. Malformed input returns `SUMO_INVALID_TRANSCRIPT` before any
+daemon raw store, and each completed or failed tool observation becomes one `session.tool` event.
+Both carry the capture digest and source line metadata. Malformed input returns `SUMO_INVALID_TRANSCRIPT` before any
 events are appended. ACP imports report `transcriptComplete: false` because protocol captures
 cannot establish that the harness exposed every action. This entry point imports saved captures.
 

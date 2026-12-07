@@ -23,6 +23,7 @@ test('the public ACP reader recovers five completed Cursor tool calls and the re
   assert.equal(calls[0].id, events[29].value.params.update.toolCallId);
   assert.equal(calls[0].sessionId, events[29].value.params.sessionId);
   assert.equal(calls[0].output, '[scrubbed]');
+  assert.deepEqual(calls[4].output, events[68].value.params.update.content);
   assert.equal(modelFromSessionResult(events[3].value.result), 'grok-4.7[context=256k,reasoning_effort=high,fast=true]');
 });
 
@@ -77,6 +78,9 @@ test('filesystem replies preserve JSON-RPC id type, reuse, and unresolved reques
     [9, [11, 12], ['/workspace/a'], 'completed'],
     [10, [13], ['/workspace/a'], 'pending']
   ]);
+  assert.deepEqual(calls.map(({ output }) => output), [
+    { content: 'ok' }, { code: -32000, message: 'denied' }, {}, undefined, { content: 'ok' }, undefined
+  ]);
 });
 
 test('ACP tool ids are scoped to a native session and report new paths additively', () => {
@@ -84,7 +88,7 @@ test('ACP tool ids are scoped to a native session and report new paths additivel
   const calls = callsFromEvents(frames(
     call('a', { sessionUpdate: 'tool_call', toolCallId: 'same', rawInput: { file_path: '/workspace/a' } }),
     call('b', { sessionUpdate: 'tool_call', toolCallId: 'same', status: 'failed' }),
-    call('a', { sessionUpdate: 'tool_call_update', toolCallId: 'same', locations: [{ path: '/workspace/b' }, null], status: 'completed' }),
+    call('a', { sessionUpdate: 'tool_call_update', toolCallId: 'same', locations: [{ path: '/workspace/b' }, null], status: 'completed', rawOutput: '', content: [{ type: 'text', text: 'fallback' }] }),
     call('a', { sessionUpdate: 'tool_call_update', status: 'completed' }),
     call('a', { sessionUpdate: '_extension', toolCallId: 'same', status: 'pending' }),
     call('c', null)
@@ -93,6 +97,7 @@ test('ACP tool ids are scoped to a native session and report new paths additivel
     ['a', [1, 3], ['/workspace/a', '/workspace/b'], 'completed'],
     ['b', [2], [], 'failed']
   ]);
+  assert.equal(calls[0].output, '');
 });
 
 test('model selection prefers standardized config options, with legacy fallback', () => {
@@ -132,14 +137,19 @@ test('normalization retains unknown methods and distinguishes repeated filesyste
     { id: 1, result: { content: 'ok' } },
     { method: 'fs/read_text_file', id: 1, params: { sessionId: 'native', path: '/workspace/b' } },
     { id: 1, error: { code: -32000, message: 'denied' } },
+    { method: 'fs/write_text_file', id: 1, params: { sessionId: 'native', path: '/workspace/b' } },
+    { id: 1, result: null },
+    { method: 'fs/write_text_file', id: 1, params: { sessionId: 'native', path: '/workspace/b' } },
     { method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'orphan' } } }
   ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n');
   const events = normalizeAcp(lines, { harness: 'cursor', capture: 'test-id' });
   assert.equal(events[0].type, 'session.raw:_vendor.extension-with-spaces');
   assert.deepEqual(events[0].ext.native.params, { unknown: true });
   const calls = events.filter((event) => event.type === 'session.tool');
-  assert.deepEqual(calls.map((event) => event.payload.tool.status), ['completed', 'failed', undefined]);
+  assert.deepEqual(calls.map((event) => event.payload.tool.status), ['completed', 'failed', 'completed']);
+  assert.deepEqual(calls.map((event) => event.payload.tool.output), [
+    { content: 'ok' }, { code: -32000, message: 'denied' }, null
+  ]);
   assert.notEqual(calls[0].id, calls[1].id);
-  assert.equal(calls[2].payload.tool.name, 'tool_call');
-  assert.equal(calls[2].sessionId, undefined);
+  assert.equal(events.at(-1).ext.native.params.update.toolCallId, 'orphan');
 });

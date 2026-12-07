@@ -5,7 +5,7 @@ import { raw } from './base/helpers.mjs';
 import { EventSchema } from './base/schema.mjs';
 
 /**
- * Map a completed ACP capture to one raw event per envelope and one final event per tool call.
+ * Map an ACP capture to one raw event per envelope and one normalized event per terminal tool call.
  * @access public
  * @param {string} text - ACP capture in JSONL format.
  * @param {{ harness: string, capture: string }} context - Producing harness and content identity.
@@ -15,7 +15,9 @@ export function normalizeAcp(text, { harness, capture }) {
   const { events } = decodeTranscript(text);
   const callsByLastLine = new Map();
   for (const call of callsFromEvents(events)) {
-    callsByLastLine.set(call.lines.at(-1), call);
+    if (call.status === 'completed' || call.status === 'failed') {
+      callsByLastLine.set(call.lines.at(-1), call);
+    }
   }
 
   const output = [];
@@ -34,11 +36,13 @@ export function normalizeAcp(text, { harness, capture }) {
     const identity = call.source === 'tool_call'
       ? [call.sessionId ?? capture, call.id]
       : [capture, call.line];
+    const tool = defined({ name: call.title ?? call.kind ?? call.source, input: call.input, status: call.status });
+    if (call.output !== undefined) tool.output = call.output;
     output.push(EventSchema.parse({
       id: JSON.stringify(['acp', harness, call.source, ...identity]),
       type: 'session.tool',
       sessionId: call.sessionId,
-      payload: { tool: defined({ name: call.title ?? call.kind ?? call.source, input: call.input, output: call.output, status: call.status }) },
+      payload: { tool },
       ext: defined({ protocol: 'acp', capture, line: call.line, lines: call.lines, toolCallId: call.id, source: call.source, kind: call.kind, paths: call.paths })
     }));
   }

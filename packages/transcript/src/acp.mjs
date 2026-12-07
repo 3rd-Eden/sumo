@@ -5,6 +5,8 @@
  * @module sumo/transcript/acp
  */
 
+import { isPlainObject } from 'sumo/util';
+
 /**
  * @typedef {string|number} RpcId
  * @typedef {{ jsonrpc: '2.0', method?: string, id?: RpcId|null, params?: Record<string, unknown>|unknown[], result?: unknown, error?: unknown } & Record<string, unknown>} Envelope
@@ -24,16 +26,6 @@
  */
 
 /**
- * Check that a parsed value is a JSON object.
- * @access private
- * @param {unknown} value - Parsed value or nested protocol data.
- * @returns {value is Record<string, unknown>} Whether object fields can be read.
- */
-function isObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-/**
  * Check that an id can be used to correlate protocol messages.
  * @access private
  * @param {unknown} value - JSON-RPC request or ACP tool id.
@@ -50,17 +42,17 @@ function isId(value) {
  * @returns {value is Envelope} Whether the record is a JSON-RPC request, notification, or response.
  */
 function isEnvelope(value) {
-  if (!isObject(value) || value.jsonrpc !== '2.0') return false;
+  if (!isPlainObject(value) || value.jsonrpc !== '2.0') return false;
   const hasId = Object.hasOwn(value, 'id');
   if (hasId && value.id !== null && !isId(value.id)) return false;
   const hasResult = Object.hasOwn(value, 'result');
   const hasError = Object.hasOwn(value, 'error');
   if (Object.hasOwn(value, 'method')) {
     if (typeof value.method !== 'string' || !value.method || hasResult || hasError) return false;
-    return !Object.hasOwn(value, 'params') || isObject(value.params) || Array.isArray(value.params);
+    return !Object.hasOwn(value, 'params') || isPlainObject(value.params) || Array.isArray(value.params);
   }
   if (!hasId || hasResult === hasError) return false;
-  return !hasError || (isObject(value.error) && Number.isInteger(value.error.code) && typeof value.error.message === 'string');
+  return !hasError || (isPlainObject(value.error) && Number.isInteger(value.error.code) && typeof value.error.message === 'string');
 }
 
 /**
@@ -114,10 +106,10 @@ export function callsFromEvents(events) {
   const pending = new Map();
 
   for (const { line, value } of events) {
-    const params = isObject(value.params) ? value.params : undefined;
+    const params = isPlainObject(value.params) ? value.params : undefined;
     const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : undefined;
     const update = params?.update;
-    if (value.method === 'session/update' && isObject(update)
+    if (value.method === 'session/update' && isPlainObject(update)
       && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
       && isId(update.toolCallId)) {
       const key = JSON.stringify([sessionId, update.toolCallId]);
@@ -130,11 +122,12 @@ export function callsFromEvents(events) {
       if (typeof update.status === 'string') call.status = update.status;
       if (update.rawInput !== undefined) call.input = update.rawInput;
       if (update.rawOutput !== undefined) call.output = update.rawOutput;
+      else if (update.content !== undefined) call.output = update.content;
       const locations = Array.isArray(update.locations) ? update.locations : [];
       for (const location of locations) {
-        if (isObject(location)) addPath(call, location.path);
+        if (isPlainObject(location)) addPath(call, location.path);
       }
-      if (isObject(update.rawInput)) {
+      if (isPlainObject(update.rawInput)) {
         addPath(call, update.rawInput.path);
         addPath(call, update.rawInput.file_path);
       }
@@ -144,7 +137,9 @@ export function callsFromEvents(events) {
       if (value.method === undefined) {
         if (!exchange) continue;
         if (exchange.call) {
-          exchange.call.status = Object.hasOwn(value, 'error') ? 'failed' : 'completed';
+          const failed = Object.hasOwn(value, 'error');
+          exchange.call.status = failed ? 'failed' : 'completed';
+          exchange.call.output = failed ? value.error : value.result;
           exchange.call.lines.push(line);
         }
         if (--exchange.count === 0) pending.delete(value.id);
@@ -224,8 +219,8 @@ export function modelFromConfigOptions(configOptions) {
  * @returns {string|null} Reported current model, or null if absent.
  */
 export function modelFromSessionResult(result) {
-  if (!isObject(result)) return null;
-  const currentModelId = isObject(result.models) ? result.models.currentModelId : undefined;
+  if (!isPlainObject(result)) return null;
+  const currentModelId = isPlainObject(result.models) ? result.models.currentModelId : undefined;
   return modelFromConfigOptions(result.configOptions) ?? (nonempty(currentModelId) ? currentModelId : null);
 }
 

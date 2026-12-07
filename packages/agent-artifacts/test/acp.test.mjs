@@ -35,6 +35,7 @@ test('explicit Cursor ACP import persists five tools and every source envelope t
   const frames = events.filter((event) => event.type.startsWith('session.raw:'));
   assert.equal(frames.length, 97);
   const native = decodeTranscript(capture).events;
+  assert.deepEqual(tools[4].payload.tool.output, native[68].value.params.update.content);
   const sourceLine = frames.find((event) => event.ext.line === 30);
   assert.equal(sourceLine.ext.capture, tools[0].ext.capture);
   assert.equal(tools[0].ext.nativeSessionId, native[29].value.params.sessionId);
@@ -46,6 +47,28 @@ test('explicit Cursor ACP import persists five tools and every source envelope t
 
   await artifacts.import(capture, opts);
   assert.deepEqual((await allEvents(db)).map((event) => event.dedupe), events.map((event) => event.dedupe));
+});
+
+test('importing a capture with unfinished tool calls preserves the raw updates and allows later completion', async (t) => {
+  const { db, cleanup } = await openTempDb();
+  t.after(cleanup);
+  const artifacts = new AcpArtifacts('cursor');
+  const opts = { db, sessionId: 'ses_acp_growing' };
+  const editInProgress = capture.split('\n').slice(0, 68).join('\n');
+  assert.equal((await artifacts.import(editInProgress, opts)).ok, true);
+  const interimEvents = await allEvents(db);
+  assert.equal(interimEvents.filter((event) => event.type === 'session.tool').length, 4);
+  const editUpdate = interimEvents.find((event) => event.ext.line === 68);
+  assert.equal(editUpdate.type, 'session.raw:session.update');
+  const raw = await db.get(editUpdate.rawRef);
+  assert.equal(raw.params.update.status, 'in_progress');
+
+  assert.equal((await artifacts.import(capture, opts)).ok, true);
+  const tools = (await allEvents(db)).filter((event) => event.type === 'session.tool');
+  assert.equal(tools.length, 5);
+  const edit = tools.find((event) => event.ext.toolCallId === raw.params.update.toolCallId);
+  assert.equal(edit.payload.tool.status, 'completed');
+  assert.deepEqual(edit.payload.tool.output, decodeTranscript(capture).events[68].value.params.update.content);
 });
 
 test('the ACP artifact importer requires harness identity and declares its tail capability', () => {
