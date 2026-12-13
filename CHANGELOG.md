@@ -1,5 +1,11 @@
 # sumo
 
+## 1.4.0
+
+### Minor Changes
+
+- 2f636a0: Add turn, exchange, model, and usage analysis for saved and streamed ACP captures.
+
 ## 1.3.0
 
 ### Minor Changes
