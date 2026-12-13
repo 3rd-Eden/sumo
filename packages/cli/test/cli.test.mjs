@@ -512,6 +512,30 @@ test('daemon start, stop, and restart control a real daemon', /** Verify daemon 
   }
 });
 
+test('daemon restarts a live home, renders human status, and rejects an unknown action', async () => {
+  const home = mkHome();
+  try {
+    const started = sink();
+    assert.equal(await daemon('start', {}, { home, out: started.out }), 0);
+    assert.match(started.text(), /daemon.*started/);
+
+    const restarted = sink();
+    assert.equal(await daemon('restart', {}, { home, out: restarted.out }), 0);
+    assert.match(restarted.text(), /daemon.*restarted/);
+
+    const status = sink();
+    assert.equal(await daemon('status', {}, { home, out: status.out }), 0);
+    assert.match(status.text(), /daemon: up/);
+
+    const unknown = sink();
+    assert.equal(await daemon('unknown', { json: true }, { home, out: unknown.out }), 1);
+    assert.equal(JSON.parse(unknown.text()).code, 'SUMO_INVALID_ARGUMENT');
+  } finally {
+    try { await daemon('stop', { json: true }, { home, out: sink().out }); } catch { killByPid(home); }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('daemon stop reports down daemon without autostarting', /** Verify daemon stop does not start a missing daemon. */ async () => {
   const home = mkHome();
   try {
@@ -927,6 +951,30 @@ test('doctor reports daemon-down (degraded) and exits non-zero', /** Verify doct
   } finally {
     killByPid(freshHome);
     fs.rmSync(freshHome, { recursive: true, force: true });
+  }
+});
+
+test('doctor renders a human report while the daemon is down', async () => {
+  const home = mkHome();
+  try {
+    const report = sink();
+    const code = await doctor({}, {
+      runtimeDiags: [{ code: 'SUMO_TEST_WARNING', message: 'warning only', severity: 'warning', source: {} }],
+      harnessRows: [],
+      cwd: home,
+      flags: {},
+      env: {},
+      home,
+      out: report.out
+    });
+
+    assert.equal(code, 1);
+    assert.match(report.text(), /daemon: down/);
+    assert.match(report.text(), /\(none registered\)/);
+    assert.match(report.text(), /SUMO_TEST_WARNING/);
+  } finally {
+    killByPid(home);
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

@@ -168,6 +168,22 @@ test('attach fails honestly: unknown session, no native id', /** Verify attach f
   assert.match(lines.join('\n'), /unknown harness/);
 });
 
+test('attach reports a stored session with no harness id', async () => {
+  await ctx.db.put(key('ses_no_harness'), {
+    id: 'ses_no_harness', state: 'ended', createdAt: 1, updatedAt: 1, ext: {}
+  });
+  const lines = [];
+  const code = await attach({ sessionId: 'ses_no_harness', json: true }, {
+    db: ctx.db,
+    env: { SUMO_HOME: ctx.home },
+    out: (line) => lines.push(line)
+  });
+
+  assert.equal(code, 1);
+  assert.match(lines.join('\n'), /SUMO_CONFIG_INVALID/);
+  assert.match(lines.join('\n'), /no harness id/);
+});
+
 test('attach surfaces a real spawn failure as SUMO_SPAWN_FAILED', /** Verify attach surfaces a real spawn failure as SUMO_SPAWN_FAILED. */ async () => {
   const lines = [];
   /** Implement out. */ function out(l) { return lines.push(l); }
