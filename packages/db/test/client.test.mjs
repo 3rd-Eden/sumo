@@ -140,13 +140,32 @@ test('scan returns ordered [key,value] pairs under a prefix', /** Verify scan re
   assert.deepEqual(out, [['txn:ses_2:0000000001', 1], ['txn:ses_2:0000000002', 2]]);
 });
 
+test('scan supports reverse limits and subscribe accepts omitted options', /** Verify scan supports reverse limits and subscribe accepts omitted options. */ async () => {
+  await db.put('txn:reverse:1', { i: 1 });
+  await db.put('txn:reverse:2', { i: 2 });
+  const rows = [];
+  for await (const [, value] of db.scan('txn:reverse:', { reverse: true, limit: 1 })) rows.push(value.i);
+  assert.deepEqual(rows, [2]);
+
+  const seq = await db.append({ dedupe: 'client-default-subscribe', type: 'client.default-subscribe', payload: { text: 'client default subscribe' } });
+  const received = [];
+  const unsubscribe = await db.subscribe(undefined, (event) => received.push(event));
+  try {
+    await waitFor(() => received.some((event) => event.seq === seq));
+    const hits = await db.search('client default subscribe', { limit: 1 });
+    assert.equal(hits.length, 1);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test('append returns a seq; subscribe flushes backlog then streams live', /** Verify append returns a seq; subscribe flushes backlog then streams live. */ async () => {
   const s1 = await db.append({ dedupe: 'uuid:e1', type: 'session.message', payload: { text: 'hello' } });
   const s2 = await db.append({ dedupe: 'uuid:e2', type: 'session.message', payload: { text: 'world' } });
   assert.ok(s2 > s1);
 
   const received = [];
-  const unsub = await db.subscribe({ since: 0 }, /** Run the callback. */ (e) => received.push(e));
+  const unsub = await db.subscribe({ since: s1 - 1 }, /** Run the callback. */ (e) => received.push(e));
   await waitFor(/** Run the callback. */ () => received.length >= 2); // backlog flush
   assert.deepEqual(received.map(/** Map one item. */ (e) => e.seq), [s1, s2]);
 

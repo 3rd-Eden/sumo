@@ -11,6 +11,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { adapters, plan, parse, isResult, CAP_UNSUPPORTED, Artifacts } from '../src/index.mjs';
@@ -149,6 +151,29 @@ test('correlation signals are extracted per-harness from the real shape', /** Ve
   assert.equal(opencode.nativeId, 'ses_2c1040e3dffeQGhjI7iEhHX8n1');
   assert.equal(opencode.cwd, '/private/tmp/example-live-opencode');
   assert.deepEqual(new adapters.opencode().signals({ records: [] }), {});
+});
+
+test('Cursor signals decode a project slug from the longest existing path', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sumo-cursor-slug-'));
+  const project = path.join(root, 'project-with-hyphens', 'work-area');
+  fs.mkdirSync(project, { recursive: true });
+  const slug = project.slice(1).replaceAll('/', '-');
+  try {
+    const signals = new adapters.cursor().signals({
+      transcriptPath: `/home/user/.cursor/projects/${slug}/agent-transcripts/native-session/native-session.jsonl`
+    });
+    assert.deepEqual(signals, {
+      project: slug,
+      nativeId: 'native-session',
+      cwd: project
+    });
+    assert.deepEqual(new adapters.cursor().signals({ transcriptPath: '/home/user/.cursor/projects/empty-window/agent-transcripts/native/native.jsonl' }), {
+      project: 'empty-window',
+      nativeId: 'native'
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('plan summarize — Cursor frontmatter is indexed; Claude headings are indexed', /** Verify plan summarize — Cursor frontmatter is indexed; Claude headings are indexed. */ async () => {

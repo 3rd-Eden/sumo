@@ -226,6 +226,20 @@ test('forward reports an unknown harness through diagnostics, not native stdout'
   assert.match(diagnostics[0].message, /unknown-harness/);
 });
 
+test('forward keeps a Claude hook fail-open when no daemon client is available', async () => {
+  const written = [];
+  const code = await forward({
+    harness: 'claude-code',
+    nativeEvent: 'PreToolUse',
+    payloadText: preToolUse,
+    cwd: '/unused',
+    out: (line) => written.push(line)
+  });
+
+  assert.equal(code, 0);
+  assert.deepEqual(written, []);
+});
+
 test('warm forward round-trip fits comfortably inside the Claude hook-timeout headroom', /** Verify warm forward round-trip fits comfortably inside the Claude hook-timeout headroom. */ async () => {
   const home = mkHome();
   const env = { ...process.env, SUMO_HOME: home };

@@ -202,6 +202,33 @@ test('control channel pushes a wake-up signal (seq), never the event payload', /
   }
 });
 
+test('control channel reports malformed JSON and invalid request shapes with safe request ids', async () => {
+  const home = mkHome();
+  const db = await open({ home, idleShutdownMs: 5000 });
+  const ctl = net.connect(paths(home).ctlSock);
+  await new Promise((resolve, reject) => { ctl.once('connect', resolve); ctl.once('error', reject); });
+  const lines = [];
+  readline.createInterface({ input: ctl }).on('line', (line) => lines.push(JSON.parse(line)));
+
+  try {
+    ctl.write('{"id":"bad-op","op":"unknown"}\n');
+    ctl.write('{"id":9,"op":"append"}\n');
+    ctl.write('{not json\n');
+    await until(() => lines.length === 3);
+
+    assert.deepEqual(lines.map(({ id, ok, error }) => [id, ok, error.code]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))), [
+      [null, false, 'SUMO_BAD_MESSAGE'],
+      [null, false, 'SUMO_BAD_MESSAGE'],
+      ['bad-op', false, 'SUMO_BAD_MESSAGE']
+    ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+  } finally {
+    ctl.destroy();
+    await db.close();
+    killByPid(home);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('search index is rebuilt from the log when the daemon restarts', /** Verify search index is rebuilt from the log when the daemon restarts. */ async () => {
   const home = mkHome();
   let db = await open({ home, idleShutdownMs: 10_000 });

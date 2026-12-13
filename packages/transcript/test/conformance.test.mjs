@@ -196,6 +196,8 @@ test('codex: auth-provider timeout details classify as auth-required', /** Verif
  assert.equal(events[0].payload.retryable, false);
  assert.equal(events[0].payload.fallback, true);
  assert.equal(events[0].ext.classification.code, 'SUMO_AUTH_REQUIRED');
+ const authMessage = [...P.stream({ method: 'error', params: { error: { message: 'failed to resolve external API key auth' } } })];
+ assert.equal(authMessage[0].ext.classification.reason, 'failed to resolve external API key auth');
 });
 
 test('opencode: committed SSE boundary fixtures stay normalized or lossless through the real parser', /** Verify opencode: committed SSE boundary fixtures stay normalized or lossless through the real parser. */ () => {
@@ -299,14 +301,57 @@ test('parser boundary drift still surfaces through public parser paths without d
   assert.equal(unclassifiedError[0].type, 'session.raw:session.error');
   assert.equal(unclassifiedError[0].payload.sumoCode, undefined);
   assert.equal(unclassifiedError[0].ts, undefined);
+
+  const copilotStarts = ['session.resumed', 'session.start', 'session.resume'].map((type) => [...copilot.stream({
+    type, data: { context: { cwd: '/workspace' } }, sessionId: 'ses_copilot'
+  })][0]);
+  assert.ok(copilotStarts.every((event) => event.type === 'session.started' && event.payload.cwd === '/workspace'));
+  assert.equal([...copilot.stream({ type: 'session.started', data: { workingDirectory: '/repo' } })][0].payload.cwd, '/repo');
+  const permission = [...copilot.file({ type: 'permission.requested', id: 'event-1', data: { permissionRequest: { kind: 'shell' } } })][0];
+  assert.equal(permission.id, 'event-1');
+  assert.equal(permission.payload.permissionRequest.kind, 'shell');
+  assert.equal([...copilot.stream({ type: 'session.error', data: 'unexpected' })][0].type, 'session.raw:session.error');
+  assert.equal([...copilot.stream({ data: {} })][0].type, 'session.raw:unknown');
+
+  const claude = new adapters['claude-code']();
+  assert.equal([...claude.stream({})][0].type, 'session.raw:unknown');
+  const claudeBody = [...claude.stream({ type: 'assistant', session_id: 'ses_claude' })];
+  assert.equal(claudeBody[0].type, 'session.raw:message');
+  assert.equal(claudeBody[0].sessionId, 'ses_claude');
+  assert.equal([...claude.file({ type: 'assistant', sessionId: 'ses_claude' })][0].type, 'session.raw:message');
+  const claudeBlocks = [...claude.file({
+    type: 'assistant', sessionId: 'ses_claude', timestamp: '2026-06-29T21:14:30.951Z',
+    message: { role: 'assistant', content: [
+      { type: 'tool_result', tool_use_id: 'call-result', content: 'ok' }, null, { type: 'future_block', value: 'kept' }
+    ] }
+  })];
+  assert.equal(claudeBlocks[0].type, 'session.tool');
+  assert.equal(claudeBlocks[0].id, 'call-result');
+  assert.equal(claudeBlocks[1].type, 'session.raw:block.unknown');
+  assert.equal(claudeBlocks[2].type, 'session.raw:block.future_block');
+  assert.equal(claudeBlocks[2].ext.block.value, 'kept');
+  assert.equal([...claude.file({ type: 'notice', uuid: 'record-1' })][0].type, 'session.raw:notice');
+  assert.equal([...claude.file({})][0].type, 'session.raw:unknown');
+
+  const cursorShapeDrift = [...cursor.stream({
+    type: 'user', session_id: 'ses_cursor', message: { role: 'user', content: { drift: true } }
+  })];
+  assert.equal(cursorShapeDrift[0].type, 'session.raw:message');
+  assert.equal(cursorShapeDrift[0].sessionId, 'ses_cursor');
+  assert.equal([...cursor.stream({})][0].type, 'session.raw:unknown');
+  assert.equal([...cursor.stream({ type: 'assistant' })][0].type, 'session.raw:message');
+  assert.equal([...cursor.file({})][0].type, 'session.raw:unknown');
 });
 
-test('codex parser covers live and rollout event families through public parser paths', /** Verify codex parser covers live and rollout event families through public parser paths. */ () => {
+test('codex parser covers stream and rollout event families through public parser paths', /** Verify codex parser covers stream and rollout event families through public parser paths. */ () => {
   const codex = new adapters.codex();
   const streamEvents = [
     ...codex.stream({}),
     ...codex.stream({ method: 'thread/started', params: {} }),
     ...codex.stream({ method: 'turn/started', params: { threadId: 'thread-live' } }),
+    ...codex.stream({ method: 'turn/started', params: { thread: { id: 'thread-nested' }, turn: [] } }),
+    ...codex.stream({ method: 'turn/completed', params: { threadId: 'thread-live', turn: { error: { message: 'rate limit' } } } }),
+    ...codex.stream({ method: 'error', params: { thread: { id: 'thread-nested' }, error: { message: 'unclassified failure' } } }),
     ...codex.stream({ method: 'item/started', params: { threadId: 'thread-live' } }),
     ...codex.stream({
       id: 7,
@@ -325,6 +370,9 @@ test('codex parser covers live and rollout event families through public parser 
     ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: { type: 'userMessage', id: 'user-item', content: 'hello' } } }),
     ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: { type: 'reasoning', id: 'reason-item', summary: [{ text: 'thinking' }, { other: true }] } } }),
     ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: { type: 'commandExecution', id: 'cmd-item', command: 'pwd', cwd: '/tmp/project', aggregatedOutput: '/tmp/project' } } }),
+    ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: { type: 'commandExecution', command: 'pwd' } } }),
+    ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: { type: 'commandExecution', command: 'pwd', exitCode: 0 } } }),
+    ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: { type: 'commandExecution', command: 'pwd', status: 'completed' } } }),
     ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live' } }),
     ...codex.stream({ method: 'item/completed', params: { threadId: 'thread-live', item: {} } }),
     ...codex.stream({ method: 'status/updated', params: { threadId: 'thread-live' } })

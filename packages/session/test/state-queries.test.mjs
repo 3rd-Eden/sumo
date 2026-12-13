@@ -428,6 +428,48 @@ test('session-await-turn-completed: surfaces classified live prerequisite failur
   assert.equal(result.code, 'SUMO_AUTH_REQUIRED');
 });
 
+test('session-await-turn-completed reads the latest frame from rawRef arrays', async () => {
+  const rawRef = 'raw:session-turn-completed:array-frame';
+  await ctx.db.put(rawRef, [
+    { params: { turn: { id: 'turn-old', status: 'completed' } } },
+    { params: { turn: { id: 'turn-from-raw', status: 'interrupted' } } }
+  ]);
+  await ctx.db.append({
+    dedupe: 'session-turn-completed:raw-ref-array',
+    type: 'session.raw:turn.completed',
+    sessionId: 'ses_completed_raw_ref',
+    rawRef,
+    payload: {}
+  });
+
+  assert.deepEqual(await call('session-await-turn-completed', {
+    sessionId: 'ses_completed_raw_ref',
+    turnId: 'turn-from-raw'
+  }), {
+    sessionId: 'ses_completed_raw_ref',
+    completedTurns: 1,
+    turnId: 'turn-from-raw',
+    status: 'interrupted'
+  });
+});
+
+test('session-await-turn-completed reads a payload-only live prerequisite code', async () => {
+  const waiting = call('session-await-turn-completed', {
+    sessionId: 'ses_completed_rate_limit',
+    timeoutMs: 2000
+  });
+  setTimeout(() => {
+    void seedEvent('ses_completed_rate_limit', {
+      type: 'session.raw:error',
+      payload: { sumoCode: 'SUMO_RATE_LIMITED' }
+    });
+  }, 50);
+
+  const result = await waiting;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'SUMO_RATE_LIMITED');
+});
+
 test('session control capabilities traverse the real daemon-hosted steer host', /** Verify session control capabilities traverse the real daemon-hosted steer host. */ async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sumo-session-control-'));
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'sumo-session-project-'));
