@@ -27,6 +27,7 @@ import { isPlainObject } from 'sumo/util';
  * @property {string} status
  * @property {number[]} [candidateResponseLines]
  * @property {number[]} [candidateRequestLines]
+ * @property {boolean} [ambiguityComplete]
  * @property {string|null} [turnId]
  * @property {Record<string, unknown>[]} [candidateResponses]
  */
@@ -142,6 +143,8 @@ export function exchangesFromEvents(events) {
   const exchanges = [];
   /** @type {Map<string, AcpExchange[]>} */
   const pending = new Map();
+  /** @type {Map<string, { requests: AcpExchange[], remaining: number }[]>} */
+  const ambiguous = new Map();
 
   for (const { line, value } of events) {
     if (typeof value.method === 'string') {
@@ -172,8 +175,46 @@ export function exchangesFromEvents(events) {
     }
 
     const key = rpcIdKey(value.id);
+    const responseDirection = messageDirection(value);
+    const groups = ambiguous.get(key) ?? [];
+    const matchingGroups = groups.filter((group) => group.requests.some((request) => directionsCanMatch(request.direction ?? null, responseDirection)));
     const candidates = pending.get(key) ?? [];
-    const matches = candidates.filter((request) => directionsCanMatch(request.direction ?? null, messageDirection(value)));
+    const matches = candidates.filter((request) => directionsCanMatch(request.direction ?? null, responseDirection));
+
+    if (matchingGroups.length > 0) {
+      const requestGroups = groups.filter((group) => !matchingGroups.includes(group));
+      const requests = matchingGroups.flatMap((group) => group.requests);
+      const remaining = matchingGroups.reduce((count, group) => count + group.remaining, 0) + matches.length - 1;
+      for (const exchange of matches) {
+        removePending(pending, key, exchange);
+        exchange.status = 'ambiguous';
+        requests.push(exchange);
+      }
+      for (const exchange of requests) {
+        if (!directionsCanMatch(exchange.direction ?? null, responseDirection)) continue;
+        exchange.status = 'ambiguous';
+        (exchange.candidateResponseLines ??= []).push(line);
+        (exchange.candidateResponses ??= []).push({ line, value });
+      }
+      const ambiguityComplete = remaining === 0;
+      if (!ambiguityComplete) requestGroups.push({ requests, remaining });
+      if (requestGroups.length > 0) ambiguous.set(key, requestGroups);
+      else ambiguous.delete(key);
+      exchanges.push({
+        id: isRpcId(value.id) ? value.id : null,
+        method: null,
+        requestLine: null,
+        responseLine: line,
+        completionLine: null,
+        lines: [line],
+        response: value,
+        status: 'ambiguous',
+        candidateRequestLines: requests.map((exchange) => /** @type {number} */ (exchange.requestLine)),
+        ambiguityComplete
+      });
+      continue;
+    }
+
     if (matches.length === 1) {
       const exchange = matches[0];
       removePending(pending, key, exchange);
@@ -185,6 +226,9 @@ export function exchangesFromEvents(events) {
         (exchange.candidateResponses ??= []).push({ line, value });
         removePending(pending, key, exchange);
       }
+      const requestGroups = ambiguous.get(key) ?? [];
+      requestGroups.push({ requests: matches, remaining: matches.length - 1 });
+      ambiguous.set(key, requestGroups);
       exchanges.push({
         id: isRpcId(value.id) ? value.id : null,
         method: null,
@@ -194,7 +238,8 @@ export function exchangesFromEvents(events) {
         lines: [line],
         response: value,
         status: 'ambiguous',
-        candidateRequestLines: matches.map((exchange) => /** @type {number} */ (exchange.requestLine))
+        candidateRequestLines: matches.map((exchange) => /** @type {number} */ (exchange.requestLine)),
+        ambiguityComplete: false
       });
     } else {
       exchanges.push({
@@ -252,9 +297,14 @@ export function analyzeAcpEvents(events, { complete = true, truncated = false, d
   const requestAt = new Map();
   /** @type {Map<number, AcpExchange>} */
   const responseAt = new Map();
+  /** @type {Map<number, AcpExchange>} */
+  const ambiguityCompletionAt = new Map();
   for (const exchange of exchanges) {
     if (typeof exchange.requestLine === 'number') requestAt.set(exchange.requestLine, exchange);
     if (typeof exchange.responseLine === 'number' && exchange.method !== null) responseAt.set(exchange.responseLine, exchange);
+    if (exchange.ambiguityComplete && typeof exchange.responseLine === 'number') {
+      ambiguityCompletionAt.set(exchange.responseLine, exchange);
+    }
   }
 
   /** @type {AcpTurn[]} */
@@ -278,6 +328,16 @@ export function analyzeAcpEvents(events, { complete = true, truncated = false, d
     const params = asObject(value.params);
     const sessionId = stringValue(params?.sessionId);
     const request = requestAt.get(line);
+
+    const ambiguityCompletion = ambiguityCompletionAt.get(line);
+    if (ambiguityCompletion) {
+      for (const requestLine of ambiguityCompletion.candidateRequestLines ?? []) {
+        const candidate = requestAt.get(requestLine);
+        if (candidate?.method !== 'session/prompt' || typeof candidate.turnId !== 'string') continue;
+        const turn = turnById.get(candidate.turnId);
+        if (turn) removeActiveTurn(activeBySession, turn);
+      }
+    }
 
     if (value.method === 'session/prompt') {
       const exchange = request ?? null;

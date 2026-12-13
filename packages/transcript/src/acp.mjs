@@ -175,7 +175,7 @@ export function decodeTranscript(text, { allowTruncatedTail = false } = {}) {
  * @throws {SyntaxError} A malformed JSON line or invalid envelope.
  */
 export function readAcpTranscript(text, { allowTruncatedTail = false, complete = true } = {}) {
-  const decoded = decodeTranscript(text, { allowTruncatedTail });
+  const decoded = decodeTranscript(text, { allowTruncatedTail: allowTruncatedTail || !complete });
   return analyzeAcpEvents(decoded.events, {
     complete: complete && !decoded.truncated,
     truncated: decoded.truncated

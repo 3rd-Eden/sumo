@@ -401,6 +401,7 @@ test('strict reads report incomplete captures and reject malformed complete evid
   assert.equal(disconnected.events.length, 1);
   assert.ok(disconnected.diagnostics.some(({ code }) => code === 'INCOMPLETE_CAPTURE'));
   assert.ok(disconnected.diagnostics.some(({ code }) => code === 'TRUNCATED_TAIL'));
+  assert.deepEqual(readAcpTranscript(`${valid}\n{"jsonrpc":"2.0",`, { complete: false }), disconnected);
   const utf8Tail = await readAcpTranscriptChunks([new Uint8Array([0x7b, 0x22, 0xc3])], { complete: false });
   assert.ok(utf8Tail.diagnostics.some(({ code }) => code === 'TRUNCATED_UTF8_TAIL'));
   await assert.rejects(readAcpTranscriptChunks([new Uint8Array([0x7b, 0x22, 0xc3])]), /invalid UTF-8/);
@@ -445,7 +446,9 @@ test('same-id replies stay ambiguous, direction can resolve them, and later ids 
     assert.equal(stringId.status, 'completed');
     assert.equal(terminal.status, 'failed');
     assert.ok(capture.diagnostics.some(({ code }) => code === 'AMBIGUOUS_EXCHANGE'));
-    assert.ok(capture.diagnostics.some(({ code }) => code === 'MISSING_REQUEST'));
+    assert.deepEqual(capture.exchanges.filter(({ method, status }) => method === null && status === 'ambiguous')
+      .map(({ responseLine }) => responseLine), [5, 6]);
+    assert.equal(capture.diagnostics.some(({ code }) => code === 'MISSING_REQUEST'), false);
     assert.equal(capture.usage.length, 0);
   }
 
@@ -461,6 +464,50 @@ test('same-id replies stay ambiguous, direction can resolve them, and later ids 
   assert.equal(directional.turns[0].status, 'completed');
   assert.equal(directional.turns[0].stopReason, 'end_turn');
   assert.equal(directional.exchanges.find(({ method }) => method === 'terminal/create').status, 'completed');
+});
+
+test('ambiguous reply slots block reused ids and retire their prompt scope', () => {
+  const capture = readAcpTranscript([
+    { method: 'session/prompt', id: 7, params: { sessionId: 's', prompt: [] } },
+    { method: 'fs/read_text_file', id: 7, params: { sessionId: 's', path: '/first' } },
+    { id: 7, error: { code: -32000, message: 'ambiguous error' } },
+    { method: 'fs/read_text_file', id: 7, params: { sessionId: 's', path: '/reused-before-replies-end' } },
+    { id: 7, result: { stopReason: 'end_turn', usage: { inputTokens: 10 } } },
+    { id: 7, result: { content: 'ambiguous read' } },
+    { method: 'fs/read_text_file', id: 7, params: { sessionId: 's', path: '/reused-after-replies-end' } },
+    { id: 7, result: { content: 'reused safely' } },
+    { method: 'session/prompt', id: 8, params: { sessionId: 's', prompt: [] } },
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'usage_update', inputTokens: 4 } } },
+    { id: 8, result: { stopReason: 'end_turn' } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+
+  const ambiguousReplies = capture.exchanges.filter(({ method, status }) => method === null && status === 'ambiguous');
+  assert.deepEqual(ambiguousReplies.map(({ responseLine, candidateRequestLines, ambiguityComplete }) => [
+    responseLine, candidateRequestLines, ambiguityComplete
+  ]), [
+    [3, [1, 2], false],
+    [5, [1, 2, 4], false],
+    [6, [1, 2, 4], true]
+  ]);
+  assert.deepEqual(ambiguousReplies[0].response.error, { code: -32000, message: 'ambiguous error' });
+  assert.equal(ambiguousReplies[1].response.result.stopReason, 'end_turn');
+
+  const firstTurn = capture.turns[0];
+  const secondTurn = capture.turns[1];
+  assert.equal(firstTurn.status, 'ambiguous');
+  assert.equal(firstTurn.response, null);
+  assert.equal(firstTurn.result, null);
+  assert.equal(firstTurn.error, null);
+  assert.equal(secondTurn.status, 'completed');
+  assert.deepEqual(capture.usage.map(({ line, turnId, ambiguousTurn }) => [line, turnId, ambiguousTurn]), [
+    [10, secondTurn.id, false]
+  ]);
+  assert.equal(capture.diagnostics.some(({ code }) => code === 'AMBIGUOUS_TURN_SCOPE'), false);
+  assert.deepEqual(capture.calls.map(({ line, status }) => [line, status]), [
+    [2, 'ambiguous'],
+    [4, 'ambiguous'],
+    [7, 'completed']
+  ]);
 });
 
 test('direction metadata from supported locations resolves known directions', () => {
