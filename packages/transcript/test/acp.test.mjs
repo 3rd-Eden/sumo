@@ -42,10 +42,34 @@ test('the public ACP reader recovers five completed Cursor tool calls and the re
   assert.equal(modelFromSessionResult(events[3].value.result), 'grok-4.7[context=256k,reasoning_effort=high,fast=true]');
 });
 
-test('the fixture has identical analysis in one byte block and JSON-split chunks', async () => {
-  const expected = readAcpTranscript(discovery);
-  const bytes = new TextEncoder().encode(discovery);
-  const cuts = [2, 13, bytes.length - 2];
+test('saved and streamed reads preserve the fixture and its evidence', async () => {
+  const fixture = readAcpTranscript(discovery);
+  assert.equal(fixture.events.length, 97);
+  assert.equal(fixture.calls.filter(({ status }) => status === 'completed').length, 5);
+  assert.equal(fixture.calls[0].status, 'completed');
+  assert.deepEqual(fixture.calls[0].lines, [30, 31, 32]);
+  assert.deepEqual(fixture.calls[0].paths, ['/workspace/.agents/skills/summarize/SKILL.md']);
+  assert.equal(fixture.turns[0].model, 'grok-4.7[context=256k,reasoning_effort=high,fast=true]');
+  assert.deepEqual(fixture.diagnostics, []);
+  assert.deepEqual(fixture.usage, []);
+
+  const sessionId = 'fbc11d9e-e91c-42bd-9cc8-01e3575ee96f';
+  const extraRecords = [
+    {
+      method: 'session/update',
+      params: { sessionId, update: {
+        sessionUpdate: 'usage_update', used: 41, size: 1000,
+        _meta: { usage: { input_tokens: 17, cached_read_tokens: 0 } },
+        usage: { output_tokens: 4 }
+      } }
+    },
+    { method: 'terminal/create', id: 900, params: { sessionId, title: 'café' } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record }));
+  const text = `${discovery.trimEnd()}\n${extraRecords.join('\n')}`;
+  const expected = readAcpTranscript(text, { complete: false });
+  const bytes = new TextEncoder().encode(text);
+  const accent = new TextEncoder().encode(text.slice(0, text.indexOf('é') + 1)).length - 1;
+  const cuts = [...new Set([2, 13, accent, accent + 1, bytes.length - 2])].sort((a, b) => a - b);
   const chunks = [];
   let start = 0;
   for (const cut of cuts) {
@@ -54,8 +78,20 @@ test('the fixture has identical analysis in one byte block and JSON-split chunks
   }
   chunks.push(bytes.slice(start));
 
-  assert.deepEqual(await readAcpTranscriptChunks([bytes]), expected);
-  assert.deepEqual(await readAcpTranscriptChunks(chunks), expected);
+  const oneBlock = await readAcpTranscriptChunks([bytes], { complete: false });
+  const chunked = await readAcpTranscriptChunks(chunks, { complete: false });
+  assert.deepEqual(oneBlock, expected);
+  assert.deepEqual(chunked, expected);
+  assert.equal(chunked.events.length, 99);
+  assert.equal(chunked.calls.filter(({ status }) => status === 'completed').length, 5);
+  assert.deepEqual(chunked.calls[0].lines, [30, 31, 32]);
+  assert.equal(chunked.turns[0].model, fixture.turns[0].model);
+  assert.deepEqual(chunked.usage.map(({ source, line }) => [source, line]), [
+    ['session/update.params.update', 98],
+    ['session/update.params.update._meta.usage', 98],
+    ['session/update.params.update.usage', 98]
+  ]);
+  assert.deepEqual(chunked.diagnostics.map(({ code }) => code), ['PENDING_EXCHANGE', 'INCOMPLETE_CAPTURE']);
 });
 
 test('decodeTranscript distinguishes a final partial write from invalid evidence', () => {
@@ -187,26 +223,28 @@ test('normalization retains unknown methods and distinguishes repeated filesyste
 });
 
 test('one reader reports exchanges, prompt turns, model and usage observations', () => {
+  const usageUpdate = {
+    sessionUpdate: 'usage_update', used: 41, size: 1000,
+    cost: { amount: 0, currency: 'EUR' },
+    costs: { USD: 1.25, GBP: 0.4 },
+    costUsd: 1.5,
+    costAmount: 0.25,
+    costCurrency: 'CAD',
+    _meta: { usage: {
+      inputTokens: 17, outputTokens: 4, cachedReadTokens: 0, total_tokens: -1,
+      model_usage: { 'fixture-model': { input_tokens: 17, output_tokens: 4 } },
+      tool_uses: { exec: 2, read: -1 }
+    } },
+    usage: { output_tokens: 4, cached_read_tokens: 0 }
+  };
   const text = [
     { method: 'initialize', id: 1, params: { protocolVersion: 1 } },
     { id: 1, result: { protocolVersion: 1, agentInfo: { name: 'fixture' } } },
     { method: 'session/new', id: 2, params: { cwd: '/workspace', mcpServers: [] } },
     { id: 2, result: { sessionId: 's', models: { currentModelId: 'fixture' } } },
     { method: 'session/prompt', id: 3, params: { sessionId: 's', prompt: [{ type: 'text', text: 'read the file' }] } },
-    { method: 'session/update', params: { sessionId: 's', update: {
-      sessionUpdate: 'usage_update', used: 41, size: 1000,
-      cost: { amount: 0, currency: 'EUR' },
-      costs: { USD: 1.25, GBP: 0.4 },
-      costUsd: 1.5,
-      costAmount: 0.25,
-      costCurrency: 'CAD',
-      _meta: { usage: {
-        inputTokens: 17, outputTokens: 4, cachedReadTokens: 0, total_tokens: -1,
-        model_usage: { 'fixture-model': { input_tokens: 17, output_tokens: 4 } },
-        tool_uses: { exec: 2, read: -1 }
-      } },
-      usage: { output_tokens: 4, cached_read_tokens: 0 }
-    } } },
+    { method: 'session/update', params: { sessionId: 's', update: usageUpdate } },
+    { method: 'session/update', params: { sessionId: 's', update: usageUpdate } },
     { id: 3, result: {
       stopReason: 'end_turn',
       usage: { input_tokens: 17, output_tokens: 4, cached_read_tokens: 0, cost: 2, currency: 'USD' },
@@ -218,7 +256,7 @@ test('one reader reports exchanges, prompt turns, model and usage observations',
   const capture = readAcpTranscript(text);
 
   assert.equal(capture.complete, true);
-  assert.equal(capture.events.length, 9);
+  assert.equal(capture.events.length, 10);
   assert.equal(capture.handshake.protocolVersion, 1);
   assert.equal(capture.handshake.status, 'completed');
   assert.deepEqual(capture.turns.map(({ status, model, stopReason, error }) => ({ status, model, stopReason, error })), [
@@ -236,6 +274,11 @@ test('one reader reports exchanges, prompt turns, model and usage observations',
   assert.deepEqual(updateUsage.tools.value.read, { state: 'invalid', value: -1 });
   const context = capture.usage.find(({ source }) => source === 'session/update.params.update');
   assert.equal(context.cumulative, 'cumulative');
+  const repeatedReports = capture.usage.filter(({ source }) => source === 'session/update.params.update');
+  assert.deepEqual(repeatedReports.map(({ line, cumulative, context: sample }) => [line, cumulative, sample.used]), [
+    [6, 'cumulative', { state: 'valid', value: 41, field: 'used' }],
+    [7, 'cumulative', { state: 'valid', value: 41, field: 'used' }]
+  ]);
   assert.deepEqual(context.context, {
     used: { state: 'valid', value: 41, field: 'used' },
     size: { state: 'valid', value: 1000, field: 'size' }
@@ -244,9 +287,10 @@ test('one reader reports exchanges, prompt turns, model and usage observations',
     ['EUR', 0], ['USD', 1.25], ['GBP', 0.4], ['USD', 1.5], ['CAD', 0.25]
   ]);
   const nestedUpdateUsage = capture.usage.find(({ source }) => source === 'session/update.params.update.usage');
+  assert.equal(nestedUpdateUsage.line, 6);
   assert.equal(nestedUpdateUsage.counters.outputTokens.value, 4);
   const promptUsage = capture.turns[0].usage.find(({ source }) => source === 'session/prompt.result.usage');
-  assert.equal(promptUsage.line, 7);
+  assert.equal(promptUsage.line, 8);
   assert.equal(promptUsage.cumulative, 'delta');
   assert.equal(promptUsage.counters.inputTokens.value, 17);
   assert.deepEqual(promptUsage.counters.cachedReadTokens, { state: 'valid', value: 0, field: 'cached_read_tokens' });
