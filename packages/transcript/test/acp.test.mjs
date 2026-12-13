@@ -3,12 +3,27 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { normalizeAcp } from 'sumo/transcript';
-import { callsFromEvents, decodeTranscript, modelFromConfigOptions, modelFromSessionResult } from 'sumo/transcript/acp';
+import {
+  callsFromEvents,
+  decodeTranscript,
+  modelFromConfigOptions,
+  modelFromSessionResult,
+  readAcpTranscript,
+  readAcpTranscriptChunks
+} from 'sumo/transcript/acp';
 
 const discovery = readFileSync(new URL('./fixtures/acp/cursor-grok-discovery.jsonl', import.meta.url), 'utf8');
 const frames = (...records) => decodeTranscript(records.map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n')).events;
 
 test('the public ACP reader recovers five completed Cursor tool calls and the reported model', () => {
+  const capture = readAcpTranscript(discovery);
+  assert.equal(capture.events.length, 97);
+  assert.equal(capture.calls.filter(({ status }) => status === 'completed').length, 5);
+  assert.equal(capture.turns[0].model, 'grok-4.7[context=256k,reasoning_effort=high,fast=true]');
+  assert.equal(capture.calls[0].status, 'completed');
+  assert.deepEqual(capture.calls[0].lines, [30, 31, 32]);
+  assert.deepEqual(capture.calls[0].paths, ['/workspace/.agents/skills/summarize/SKILL.md']);
+
   const { events, truncated } = decodeTranscript(discovery);
   assert.equal(truncated, false);
   assert.equal(events.length, 97);
@@ -25,6 +40,22 @@ test('the public ACP reader recovers five completed Cursor tool calls and the re
   assert.equal(calls[0].output, '[scrubbed]');
   assert.deepEqual(calls[4].output, events[68].value.params.update.content);
   assert.equal(modelFromSessionResult(events[3].value.result), 'grok-4.7[context=256k,reasoning_effort=high,fast=true]');
+});
+
+test('the fixture has identical analysis in one byte block and JSON-split chunks', async () => {
+  const expected = readAcpTranscript(discovery);
+  const bytes = new TextEncoder().encode(discovery);
+  const cuts = [2, 13, bytes.length - 2];
+  const chunks = [];
+  let start = 0;
+  for (const cut of cuts) {
+    chunks.push(bytes.slice(start, cut));
+    start = cut;
+  }
+  chunks.push(bytes.slice(start));
+
+  assert.deepEqual(await readAcpTranscriptChunks([bytes]), expected);
+  assert.deepEqual(await readAcpTranscriptChunks(chunks), expected);
 });
 
 test('decodeTranscript distinguishes a final partial write from invalid evidence', () => {
@@ -46,6 +77,7 @@ test('decodeTranscript distinguishes a final partial write from invalid evidence
   assert.deepEqual(decodeTranscript('\n '), { events: [], truncated: false });
   for (const prefix of ['{', '{"a":1,', '{"a"', '{"a":"\\u2']) {
     assert.equal(decodeTranscript(response + '\n' + prefix, { allowTruncatedTail: true }).truncated, true);
+  assert.equal(decodeTranscript(`${response}\n{\n\n`, { allowTruncatedTail: true }).truncated, true);
   }
   assert.deepEqual(decodeTranscript(response, { allowTruncatedTail: true }), {
     events: [{ line: 1, value: JSON.parse(response) }], truncated: false
@@ -74,7 +106,7 @@ test('filesystem replies preserve JSON-RPC id type, reuse, and unresolved reques
     [8, [1, 4], ['/workspace/a'], 'completed'],
     ['8', [2, 3], ['/workspace/b'], 'failed'],
     [8, [5, 6], ['/workspace/b'], 'completed'],
-    [9, [7], ['/workspace/a'], 'pending'],
+    [9, [7], ['/workspace/a'], 'ambiguous'],
     [9, [11, 12], ['/workspace/a'], 'completed'],
     [10, [13], ['/workspace/a'], 'pending']
   ]);
@@ -152,4 +184,317 @@ test('normalization retains unknown methods and distinguishes repeated filesyste
   ]);
   assert.notEqual(calls[0].id, calls[1].id);
   assert.equal(events.at(-1).ext.native.params.update.toolCallId, 'orphan');
+});
+
+test('one reader reports exchanges, prompt turns, model and usage observations', () => {
+  const text = [
+    { method: 'initialize', id: 1, params: { protocolVersion: 1 } },
+    { id: 1, result: { protocolVersion: 1, agentInfo: { name: 'fixture' } } },
+    { method: 'session/new', id: 2, params: { cwd: '/workspace', mcpServers: [] } },
+    { id: 2, result: { sessionId: 's', models: { currentModelId: 'fixture' } } },
+    { method: 'session/prompt', id: 3, params: { sessionId: 's', prompt: [{ type: 'text', text: 'read the file' }] } },
+    { method: 'session/update', params: { sessionId: 's', update: {
+      sessionUpdate: 'usage_update', used: 41, size: 1000,
+      cost: { amount: 0, currency: 'EUR' },
+      costs: { USD: 1.25, GBP: 0.4 },
+      costUsd: 1.5,
+      costAmount: 0.25,
+      costCurrency: 'CAD',
+      _meta: { usage: {
+        inputTokens: 17, outputTokens: 4, cachedReadTokens: 0, total_tokens: -1,
+        model_usage: { 'fixture-model': { input_tokens: 17, output_tokens: 4 } },
+        tool_uses: { exec: 2, read: -1 }
+      } },
+      usage: { output_tokens: 4, cached_read_tokens: 0 }
+    } } },
+    { id: 3, result: {
+      stopReason: 'end_turn',
+      usage: { input_tokens: 17, output_tokens: 4, cached_read_tokens: 0, cost: 2, currency: 'USD' },
+      _meta: { usage: { outputTokens: 3, toolUses: -1 } }
+    } },
+    { method: 'session/prompt', id: 4, params: { sessionId: 's', prompt: [{ type: 'text', text: 'continue' }] } },
+    { id: 4, error: { code: -32000, message: 'prompt failed' } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n');
+  const capture = readAcpTranscript(text);
+
+  assert.equal(capture.complete, true);
+  assert.equal(capture.events.length, 9);
+  assert.equal(capture.handshake.protocolVersion, 1);
+  assert.equal(capture.handshake.status, 'completed');
+  assert.deepEqual(capture.turns.map(({ status, model, stopReason, error }) => ({ status, model, stopReason, error })), [
+    { status: 'completed', model: 'fixture', stopReason: 'end_turn', error: null },
+    { status: 'failed', model: 'fixture', stopReason: null, error: { code: -32000, message: 'prompt failed' } }
+  ]);
+  const updateUsage = capture.usage.find(({ source }) => source === 'session/update.params.update._meta.usage');
+  assert.equal(updateUsage.line, 6);
+  assert.equal(updateUsage.counters.inputTokens.value, 17);
+  assert.equal(updateUsage.counters.outputTokens.value, 4);
+  assert.deepEqual(updateUsage.counters.cachedReadTokens, { state: 'valid', value: 0, field: 'cachedReadTokens' });
+  assert.deepEqual(updateUsage.counters.totalTokens, { state: 'invalid', value: -1, field: 'total_tokens' });
+  assert.deepEqual(updateUsage.counters.reasoningTokens, { state: 'missing' });
+  assert.equal(updateUsage.models.value['fixture-model'].inputTokens.value, 17);
+  assert.deepEqual(updateUsage.tools.value.read, { state: 'invalid', value: -1 });
+  const context = capture.usage.find(({ source }) => source === 'session/update.params.update');
+  assert.equal(context.cumulative, 'cumulative');
+  assert.deepEqual(context.context, {
+    used: { state: 'valid', value: 41, field: 'used' },
+    size: { state: 'valid', value: 1000, field: 'size' }
+  });
+  assert.deepEqual(context.costs.items.map(({ currency, amount }) => [currency, amount.value]), [
+    ['EUR', 0], ['USD', 1.25], ['GBP', 0.4], ['USD', 1.5], ['CAD', 0.25]
+  ]);
+  const nestedUpdateUsage = capture.usage.find(({ source }) => source === 'session/update.params.update.usage');
+  assert.equal(nestedUpdateUsage.counters.outputTokens.value, 4);
+  const promptUsage = capture.turns[0].usage.find(({ source }) => source === 'session/prompt.result.usage');
+  assert.equal(promptUsage.line, 7);
+  assert.equal(promptUsage.cumulative, 'delta');
+  assert.equal(promptUsage.counters.inputTokens.value, 17);
+  assert.deepEqual(promptUsage.counters.cachedReadTokens, { state: 'valid', value: 0, field: 'cached_read_tokens' });
+  const promptMetaUsage = capture.turns[0].usage.find(({ source }) => source === 'session/prompt.result._meta.usage');
+  assert.equal(promptMetaUsage.counters.outputTokens.value, 3);
+  assert.equal(promptMetaUsage.tools.state, 'invalid');
+  assert.deepEqual(promptUsage.costs.items, [{
+    currency: 'USD', amount: { state: 'valid', value: 2, field: 'cost' }
+  }]);
+  assert.equal(capture.turns[1].usage.length, 0);
+});
+
+test('text and byte chunks produce the same facts, including split UTF-8 and JSON tokens', async () => {
+  const text = [
+    { method: 'session/new', id: 1, params: { cwd: '/workspace' } },
+    { id: 1, result: { sessionId: 's', models: { currentModelId: 'fixture' } } },
+    { method: 'session/prompt', id: 2, params: { sessionId: 's', prompt: [{ type: 'text', text: 'café' }] } },
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'usage_update', used: 1, size: 8 } } },
+    { id: 2, result: { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 0 } } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n');
+  const bytes = new TextEncoder().encode(text);
+  const accent = new TextEncoder().encode(text.slice(0, text.indexOf('é') + 1)).length - 1;
+  const cuts = [...new Set([2, 13, accent, accent + 1, bytes.length - 2])].sort((a, b) => a - b);
+  const chunks = [];
+  let start = 0;
+  for (const cut of cuts) {
+    chunks.push(bytes.slice(start, cut));
+    start = cut;
+  }
+  chunks.push(bytes.slice(start));
+  async function* byteStream() {
+    yield* chunks;
+  }
+  const expected = readAcpTranscript(text);
+  assert.deepEqual(await readAcpTranscriptChunks(byteStream()), expected);
+  assert.deepEqual(await readAcpTranscriptChunks([text.slice(0, 7), text.slice(7, 23), text.slice(23)]), expected);
+});
+
+test('strict reads report incomplete captures and reject malformed complete evidence', async () => {
+  const valid = '{"jsonrpc":"2.0","id":1,"result":null}';
+  const lastWithoutNewline = readAcpTranscript(valid);
+  assert.equal(lastWithoutNewline.events.length, 1);
+  assert.equal(lastWithoutNewline.complete, true);
+  assert.throws(() => readAcpTranscript(`${valid}\n{\n${valid}`), /at line 2/);
+  assert.throws(() => readAcpTranscript(`${valid}\n{`), /at line 2/);
+  assert.throws(() => readAcpTranscript(`${valid}\n{"jsonrpc":"2.0","method":"x","id":false}`), /invalid JSON-RPC envelope at line 2/);
+
+  const disconnected = await readAcpTranscriptChunks([`${valid}\n{"jsonrpc":"2.0",`], { complete: false });
+  assert.equal(disconnected.complete, false);
+  assert.equal(disconnected.truncated, true);
+  assert.equal(disconnected.events.length, 1);
+  assert.ok(disconnected.diagnostics.some(({ code }) => code === 'INCOMPLETE_CAPTURE'));
+  assert.ok(disconnected.diagnostics.some(({ code }) => code === 'TRUNCATED_TAIL'));
+  const utf8Tail = await readAcpTranscriptChunks([new Uint8Array([0x7b, 0x22, 0xc3])], { complete: false });
+  assert.ok(utf8Tail.diagnostics.some(({ code }) => code === 'TRUNCATED_UTF8_TAIL'));
+  await assert.rejects(readAcpTranscriptChunks([new Uint8Array([0x7b, 0x22, 0xc3])]), /invalid UTF-8/);
+});
+
+test('same-id replies stay ambiguous, direction can resolve them, and later ids can be reused', () => {
+  const makeCapture = (reversed = false) => {
+    const replies = [
+      { id: 2, result: { stopReason: 'end_turn', usage: { inputTokens: 17 } } },
+      { id: 2, error: { code: -32000, message: 'read failed' } }
+    ];
+    if (reversed) replies.reverse();
+    return [
+      { method: 'session/new', id: 1, params: {} },
+      { id: 1, result: { sessionId: 's' } },
+      { method: 'session/prompt', id: 2, params: { sessionId: 's', prompt: [] } },
+      { method: 'fs/read_text_file', id: 2, params: { sessionId: 's', path: '/workspace/SKILL.md' } },
+      ...replies,
+      { method: 'fs/write_text_file', id: 2, params: { sessionId: 's', path: '/workspace/later' } },
+      { id: 2, result: { ok: true } },
+      { method: 'fs/read_text_file', id: '2', params: { sessionId: 's', path: '/workspace/string-id' } },
+      { id: '2', result: { content: 'ok' } },
+      { method: 'terminal/create', id: 9, params: { sessionId: 's' } },
+      { id: 9, error: { code: -32001, message: 'terminal failed' } }
+    ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n');
+  };
+
+  for (const reversed of [false, true]) {
+    const capture = readAcpTranscript(makeCapture(reversed));
+    const prompt = capture.exchanges.find(({ method }) => method === 'session/prompt');
+    const read = capture.exchanges.find(({ method, requestLine }) => method === 'fs/read_text_file' && requestLine === 4);
+    const laterWrite = capture.exchanges.find(({ method, requestLine }) => method === 'fs/write_text_file' && requestLine > 4);
+    const stringId = capture.exchanges.find(({ id, requestLine }) => id === '2' && requestLine);
+    const terminal = capture.exchanges.find(({ method }) => method === 'terminal/create');
+    assert.equal(prompt.status, 'ambiguous');
+    assert.equal(capture.turns[0].status, 'ambiguous');
+    assert.equal(read.status, 'ambiguous');
+    assert.deepEqual(laterWrite.status, 'completed');
+    assert.equal(stringId.status, 'completed');
+    assert.equal(terminal.status, 'failed');
+    assert.ok(capture.diagnostics.some(({ code }) => code === 'AMBIGUOUS_EXCHANGE'));
+    assert.ok(capture.diagnostics.some(({ code }) => code === 'MISSING_REQUEST'));
+    assert.equal(capture.usage.length, 0);
+  }
+
+  const directional = readAcpTranscript([
+    { method: 'fs/read_text_file', id: 2, direction: 'client', params: { sessionId: 's', path: '/a' } },
+    { method: 'session/prompt', id: 2, direction: 'agent', params: { sessionId: 's', prompt: [] } },
+    { id: 2, direction: 'agent', result: { content: 'ok' } },
+    { id: 2, direction: 'client', result: { stopReason: 'end_turn' } },
+    { method: 'terminal/create', id: 3, direction: 'custom', params: { sessionId: 's' } },
+    { id: 3, direction: 'custom', result: { terminalId: 't' } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+  assert.equal(directional.calls[0].status, 'completed');
+  assert.equal(directional.turns[0].status, 'completed');
+  assert.equal(directional.turns[0].stopReason, 'end_turn');
+  assert.equal(directional.exchanges.find(({ method }) => method === 'terminal/create').status, 'completed');
+});
+
+test('direction metadata from supported locations resolves known directions', () => {
+  const exchanges = [
+    [1, { _meta: { direction: 'client' } }, { meta: { direction: 'agent' } }],
+    [2, { params: { _meta: { direction: 'incoming' } } }, { params: { meta: { direction: 'outgoing' } } }],
+    [3, { params: { meta: { direction: 'incoming' } } }, { params: { _meta: { direction: 'agent' } } }],
+    [4, { params: { direction: 'client' } }, { params: { direction: 'agent' } }]
+  ].flatMap(([id, requestMeta, responseMeta]) => [
+    { method: 'terminal/create', id, params: {}, ...requestMeta },
+    { id, result: { terminalId: `t${id}` }, ...responseMeta }
+  ]);
+  const capture = readAcpTranscript(exchanges.map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+
+  assert.deepEqual(capture.exchanges.map(({ status }) => status), ['completed', 'completed', 'completed', 'completed']);
+});
+
+test('turns keep session scope and tool calls keep their start prompt when ids are reused', () => {
+  const records = [
+    { method: 'session/new', id: 1, params: {} },
+    { id: 1, result: { sessionId: 'a', models: { currentModelId: 'old' } } },
+    { method: 'session/new', id: 2, params: {} },
+    { id: 2, result: { sessionId: 'b', models: { currentModelId: 'other' } } },
+    { method: 'session/update', params: { sessionId: 'a', update: { sessionUpdate: 'tool_call', toolCallId: 'same', status: 'in_progress' } } },
+    { method: 'session/prompt', id: 3, params: { sessionId: 'a', prompt: [] } },
+    { method: 'session/prompt', id: 4, params: { sessionId: 'b', prompt: [] } },
+    { method: 'session/update', params: { sessionId: 'a', update: { sessionUpdate: 'tool_call_update', toolCallId: 'same', status: 'completed' } } },
+    { method: 'session/update', params: { sessionId: 'b', update: { sessionUpdate: 'tool_call', toolCallId: 'same', status: 'completed' } } },
+    { id: 4, result: { stopReason: 'end_turn' } },
+    { id: 3, result: { stopReason: 'end_turn' } },
+    { method: 'session/prompt', id: 5, params: { sessionId: 'a', prompt: [] } },
+    { method: 'session/update', params: { sessionId: 'a', update: { sessionUpdate: 'tool_call', toolCallId: 'same', status: 'in_progress' } } },
+    { method: 'session/update', params: { sessionId: 'a', update: { sessionUpdate: 'tool_call_update', toolCallId: 'same', status: 'completed' } } },
+    { id: 5, result: { stopReason: 'end_turn' } },
+    { method: 'session/prompt', id: 6, params: { sessionId: 'a', prompt: [] } }
+  ];
+  const capture = readAcpTranscript(records.map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+
+  assert.deepEqual(capture.turns.map(({ sessionId, status, model }) => [sessionId, status, model]), [
+    ['a', 'completed', 'old'], ['b', 'completed', 'other'], ['a', 'completed', 'old'], ['a', 'pending', 'old']
+  ]);
+  assert.equal(capture.calls.length, 3);
+  assert.deepEqual(capture.calls.map(({ sessionId, turnId, status, lines }) => [sessionId, turnId, status, lines]), [
+    ['a', null, 'completed', [5, 8]],
+    ['b', capture.turns[1].id, 'completed', [9]],
+    ['a', capture.turns[2].id, 'completed', [13, 14]]
+  ]);
+  assert.deepEqual(capture.turns.map(({ calls }) => calls.map(({ sessionId }) => sessionId)), [[], ['b'], ['a'], []]);
+});
+
+test('updates with overlapping prompts do not belong to either turn', () => {
+  const capture = readAcpTranscript([
+    { method: 'session/new', id: 1, params: {} },
+    { id: 1, result: { sessionId: 's' } },
+    { method: 'session/prompt', id: 2, params: { sessionId: 's', prompt: [] } },
+    { method: 'session/prompt', id: 3, params: { sessionId: 's', prompt: [] } },
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'usage_update', used: 1, size: 8 } } },
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'ambiguous', status: 'in_progress' } } },
+    { id: 2, result: { stopReason: 'end_turn' } },
+    { id: 3, result: { stopReason: 'end_turn' } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+
+  assert.equal(capture.turns[0].usage.length, 0);
+  assert.equal(capture.turns[1].usage.length, 0);
+  assert.equal(capture.usage[0].turnId, null);
+  assert.equal(capture.usage[0].ambiguousTurn, true);
+  assert.equal(capture.calls[0].turnId, null);
+  assert.equal(capture.calls[0].ambiguousTurn, true);
+  assert.equal(capture.diagnostics.filter(({ code }) => code === 'AMBIGUOUS_TURN_SCOPE').length, 2);
+});
+
+test('duplicate active tool ids stay ambiguous across their updates', () => {
+  const toolUpdate = (sessionUpdate, status) => ({
+    method: 'session/update',
+    params: { sessionId: 's', update: { sessionUpdate, toolCallId: 'same', status } }
+  });
+  const capture = readAcpTranscript([
+    toolUpdate('tool_call', 'in_progress'),
+    toolUpdate('tool_call', 'in_progress'),
+    toolUpdate('tool_call_update', 'completed')
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+
+  assert.deepEqual(capture.calls.map(({ status, ambiguousLines }) => [status, ambiguousLines]), [
+    ['ambiguous', [2, 3]], ['ambiguous', [2, 3]]
+  ]);
+  assert.equal(capture.diagnostics.filter(({ code }) => code === 'AMBIGUOUS_TOOL_CALL').length, 2);
+});
+
+test('an unmatched response with a session id does not complete the prompt', () => {
+  const capture = readAcpTranscript([
+    { method: 'session/prompt', id: 2, params: { sessionId: 's', prompt: [] } },
+    { id: 99, params: { sessionId: 's' }, result: { stopReason: 'end_turn', usage: { inputTokens: 17 } } }
+  ].map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+
+  assert.equal(capture.exchanges[1].status, 'missing');
+  assert.equal(capture.turns[0].status, 'pending');
+  assert.equal(capture.turns[0].events.some(({ line }) => line === 2), true);
+  assert.equal(capture.turns[0].usage.length, 0);
+});
+
+test('model changes apply only after successful replies and config updates', () => {
+  const select = (currentValue) => [{ id: 'model', category: 'model', type: 'select', currentValue }];
+  const records = [
+    { method: 'session/new', id: 1, params: { configOptions: select('request-model') } },
+    { id: 1, result: { sessionId: 's', configOptions: select('first') } },
+    { method: 'session/set_model', id: 2, params: { sessionId: 's', modelId: 'failed' } },
+    { id: 2, error: { code: -1, message: 'no' } },
+    { method: 'session/prompt', id: 3, params: { sessionId: 's', prompt: [] } },
+    { id: 3, result: { stopReason: 'end_turn' } },
+    { method: 'session/set_model', id: 4, params: { sessionId: 's', modelId: 'second' } },
+    { id: 4, result: {} },
+    { method: 'session/prompt', id: 5, params: { sessionId: 's', prompt: [] } },
+    { id: 5, result: { stopReason: 'end_turn' } },
+    { method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'config_option_update', configOptions: select('third') } } },
+    { method: 'session/set_model', id: 6, params: { sessionId: 's', modelId: 'pending' } },
+    { method: 'session/prompt', id: 7, params: { sessionId: 's', prompt: [] } },
+    { id: 7, result: { stopReason: 'end_turn' } },
+    { method: 'session/new', id: 8, params: { configOptions: select('request-options') } },
+    { id: 8, result: { sessionId: 'other' } },
+    { method: 'session/prompt', id: 9, params: { sessionId: 'other', prompt: [] } },
+    { id: 9, result: { stopReason: 'end_turn' } },
+    { method: 'session/load', id: 10, params: { sessionId: 'loaded' } },
+    { id: 10, result: { sessionId: 'loaded', models: { currentModelId: 'loaded-model' } } },
+    { method: 'session/prompt', id: 11, params: { sessionId: 'loaded', prompt: [] } },
+    { id: 11, result: { stopReason: 'end_turn' } },
+    { method: 'session/set_config_option', id: 12, params: { sessionId: 's', configId: 'model', value: 'configured-model' } },
+    { id: 12, result: {} },
+    { method: 'session/prompt', id: 13, params: { sessionId: 's', prompt: [] } },
+    { id: 13, result: { stopReason: 'end_turn' } },
+    { method: 'session/set_model', id: 14, params: { sessionId: 's', modelId: '' } },
+    { id: 14, result: null },
+    { method: 'session/prompt', id: 15, params: { prompt: [] } },
+    { id: 15, result: { stopReason: 'end_turn' } }
+  ];
+  const capture = readAcpTranscript(records.map((record) => JSON.stringify({ jsonrpc: '2.0', ...record })).join('\n'));
+  assert.deepEqual(capture.turns.map(({ model, modelSource }) => [model, modelSource?.type ?? null]), [
+    ['first', 'session/new'], ['second', 'session/set_model'], ['third', 'config_option_update'],
+    ['request-options', 'session/new'], ['loaded-model', 'session/load'], ['configured-model', 'session/set_config_option'], [null, null]
+  ]);
+  assert.equal(capture.exchanges.find(({ id }) => id === 6).status, 'pending');
 });

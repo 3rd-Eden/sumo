@@ -1098,6 +1098,29 @@ sumo doctor                   # lists configured harnesses and their ids
 
 ---
 
+<a id="error-sumo-acp-harness-required"></a>
+### `SUMO_ACP_HARNESS_REQUIRED` — an ACP import has no harness id
+
+**Raised from:** `new AcpArtifacts(harness)`
+
+**What happened:** Sumo needs the id of the harness that made the ACP capture. The id is missing or blank.
+
+**How to fix it:** Pass the producing harness id, such as `claude-code`, `codex`, or `cursor`.
+
+---
+
+<a id="error-sumo-invalid-transcript"></a>
+### `SUMO_INVALID_TRANSCRIPT` — an ACP capture is invalid
+
+**Raised from:** `AcpArtifacts.import(text)`
+
+**What happened:** Sumo could not read the capture as valid ACP JSONL. The message gives the line with the
+invalid JSON or JSON-RPC envelope.
+
+**How to fix it:** Fix the line in the source capture, then import the capture again.
+
+---
+
 <a id="error-sumo-no-transport"></a>
 ### `SUMO_NO_TRANSPORT` — the harness has no active connection
 

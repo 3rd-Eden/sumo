@@ -16,25 +16,78 @@ Imported as `sumo/transcript`.
 
 ## Agent Client Protocol captures
 
-`sumo/transcript/acp` reads finite ACP JSONL captures across harnesses:
+`sumo/transcript/acp` reads ACP JSONL captures across harnesses. `readAcpTranscript` reads a saved
+capture. `readAcpTranscriptChunks` reads text or UTF-8 byte chunks from a stream. Both return the
+same facts:
 
 ```js
-import { decodeTranscript, callsFromEvents, modelFromSessionResult } from 'sumo/transcript/acp';
+import { readAcpTranscript } from 'sumo/transcript/acp';
 
-const { events, truncated } = decodeTranscript(text);
-const calls = callsFromEvents(events);
+const capture = readAcpTranscript(text);
+const { events, exchanges, turns, calls, usage, diagnostics } = capture;
 ```
 
-- `decodeTranscript` preserves each JSON-RPC envelope with its one-based physical line number,
-  including unknown methods and fields. It throws with the line number on invalid JSON or an
-  invalid envelope. `allowTruncatedTail: true` tolerates one final nonblank line that cannot be
-  parsed as JSON and returns `truncated: true`. Use strict decoding for completed imports.
-- `callsFromEvents` assembles incremental tool updates by native session and tool call id. It
-  reports the first line, all contributing lines, and the final reported state of each call.
-  Filesystem requests are correlated with replies by JSON-RPC id. Concurrent requests sharing an
-  id remain unresolved if the capture has no direction information to disambiguate their replies.
-- `modelFromSessionResult(result)` reads the model selection, with a fallback to the legacy
-  model list. `modelFromConfigOptions(options)` reads the selection from config options directly.
+- `events` keeps every valid envelope, unknown method, unknown field, and physical line number.
+- `exchanges` keeps each request and its response, error, session, line numbers, and status. Status
+  is `completed`, `failed`, `pending`, `ambiguous`, `missing`, or `notification`.
+- `turns` lists `session/prompt` requests in capture order. Each turn keeps its start model and
+  source, stop reason, prompt error, events, calls, and usage. Updates and calls keep the session
+  and prompt that first reported them. A call that starts before a prompt stays outside that turn.
+- `calls` keeps full-trace tool and file observations. A reused tool id starts a new call after the
+  earlier call ends.
+- `usage` keeps each report with its line and source path. Token and context fields use
+  `{ state: 'valid', value }`, `{ state: 'missing' }`, or `{ state: 'invalid', value }`. Zero is a
+  valid value. Cost reports keep their currency and are not added together. The reader does not
+  combine repeated reports.
+- `diagnostics` reports ambiguous, pending, and unmatched exchanges, plus incomplete input.
+  `complete` is false when the caller marks a stream as disconnected or when the final line is
+  truncated. A valid final line does not need a newline.
+- `handshake` keeps the initialize request, reply or error, and reported protocol version.
+
+Run the [offline example](examples/acp-replay.mjs) with `node packages/transcript/examples/acp-replay.mjs capture.jsonl`.
+It needs no agent, credentials, or network.
+
+### Ambiguous messages and failures
+
+JSON-RPC peers can use the same id at the same time. If two requests with one id are still open and
+the capture has no direction, their replies are ambiguous. The reader marks those exchanges
+`ambiguous`. It does not choose a reply by line order. A later request can reuse the id after the
+ambiguous requests leave the pending set. The number `2` and string `"2"` are separate ids.
+
+The reader uses direction only when the capture reports it. It reads `direction` on the envelope,
+`meta.direction`, `_meta.direction`, or the same fields in `params`. The values `client`, `agent`,
+`incoming`, `outgoing`, `in`, and `out` identify opposite peers or directions.
+
+Complete reads are strict. A malformed JSON line or invalid envelope throws an error. The optional
+`allowTruncatedTail: true` setting keeps the existing behavior: it skips one malformed final JSON
+line and sets `truncated` to true. It does not accept an invalid envelope. For a stream that ends
+after a disconnect, pass `complete: false`; the reader keeps valid lines and reports
+`INCOMPLETE_CAPTURE`. It reports a malformed final fragment as truncated and does not add it to
+`events`. A malformed interior line still throws.
+
+### Stream a capture
+
+```js
+import { createReadStream } from 'node:fs';
+import { readAcpTranscriptChunks } from 'sumo/transcript/acp';
+
+const capture = await readAcpTranscriptChunks(createReadStream('capture.jsonl'));
+```
+
+Pass `{ complete: false }` when the source closed before it recorded the end of the capture. The
+reader handles split UTF-8 characters and JSON lines.
+
+### Migration
+
+Use `readAcpTranscript` in place of separate calls to `decodeTranscript`, `callsFromEvents`,
+`modelFromConfigOptions`, and `modelFromSessionResult`. Keep those four exports when a caller needs
+only one fact. For a streamed capture, use `readAcpTranscriptChunks` instead of a separate line
+parser. In a consumer, `exchanges` replaces response indexes, `turns` replaces active-model and
+turn-evidence tracking, and `usage` replaces separate usage update and normalization passes.
+
+This gives `acp-evals` one reader for `createLineParser`, `responseIndex`, `activeModel`,
+`observedAgent`, `turnEvidence`, `promptResults`, `usageUpdates`, and `normalizeUsage`. The evaluator
+still decides which stop reasons, evidence, skills, prices, grades, and gates it accepts.
 
 To persist a capture under its producing harness, use [`AcpArtifacts`](../agent-artifacts#agent-client-protocol-captures).
 

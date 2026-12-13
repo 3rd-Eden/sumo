@@ -1,6 +1,6 @@
 import { defined } from 'sumo/util';
 
-import { callsFromEvents, decodeTranscript } from './acp.mjs';
+import { readAcpTranscript } from './acp.mjs';
 import { raw } from './base/helpers.mjs';
 import { EventSchema } from './base/schema.mjs';
 
@@ -12,9 +12,9 @@ import { EventSchema } from './base/schema.mjs';
  * @returns {import('./base/schema.mjs').NormalizedEventInput[]} Events in source order.
  */
 export function normalizeAcp(text, { harness, capture }) {
-  const { events } = decodeTranscript(text);
+  const { events, calls } = readAcpTranscript(text);
   const callsByLastLine = new Map();
-  for (const call of callsFromEvents(events)) {
+  for (const call of calls) {
     if (call.status === 'completed' || call.status === 'failed') {
       callsByLastLine.set(call.lines.at(-1), call);
     }

@@ -1,45 +1,39 @@
 /**
- * Read finite Agent Client Protocol (ACP) captures. The protocol is shared across harnesses,
- * and these records carry no assumption about which harness produced them.
+ * Read finite and streamed Agent Client Protocol (ACP) captures.
  *
  * @module sumo/transcript/acp
  */
 
 import { isPlainObject } from 'sumo/util';
 
+import { analyzeAcpEvents } from './acp-analysis.mjs';
+
+export { callsFromEvents, exchangesFromEvents, modelFromConfigOptions, modelFromSessionResult } from './acp-analysis.mjs';
+
 /**
  * @typedef {string|number} RpcId
  * @typedef {{ jsonrpc: '2.0', method?: string, id?: RpcId|null, params?: Record<string, unknown>|unknown[], result?: unknown, error?: unknown } & Record<string, unknown>} Envelope
  * @typedef {{ line: number, value: Envelope }} AcpEvent
- * @typedef {object} ToolCall
- * @property {RpcId} id - Tool call id or filesystem JSON-RPC request id.
- * @property {number} line - First physical line reporting the call.
- * @property {number[]} lines - Every physical line contributing to the observation.
- * @property {string} [sessionId] - Native ACP session id, if carried by the request or update.
- * @property {'tool_call'|'fs/read_text_file'|'fs/write_text_file'} source - ACP record family.
- * @property {string[]} paths - Paths reported in locations or tool inputs.
- * @property {unknown} [input] - Native tool input or filesystem request parameters.
- * @property {unknown} [output] - Native tool output, if reported.
- * @property {string} [kind] - ACP tool kind.
- * @property {string} [status] - Last status reported by the harness or inferred from the filesystem response.
- * @property {string} [title] - Harness-provided title.
+ * @typedef {import('./acp-analysis.mjs').AcpAnalysis} AcpAnalysis
  */
 
 /**
- * Check that an id can be used to correlate protocol messages.
+ * Check whether a JSON-RPC id can be used for correlation.
+ *
  * @access private
- * @param {unknown} value - JSON-RPC request or ACP tool id.
- * @returns {value is RpcId} Whether the id carries a usable string or number.
+ * @param {unknown} value - A decoded JSON-RPC id.
+ * @returns {value is RpcId} Whether the id is a string or finite number.
  */
 function isId(value) {
   return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
 }
 
 /**
- * Check only the JSON-RPC envelope, preserving unknown methods and fields.
+ * Check the JSON-RPC envelope and keep unknown fields.
+ *
  * @access private
- * @param {unknown} value - Decoded JSONL record.
- * @returns {value is Envelope} Whether the record is a JSON-RPC request, notification, or response.
+ * @param {unknown} value - A decoded JSONL record.
+ * @returns {value is Envelope} Whether the record is a valid request, notification, or response.
  */
 function isEnvelope(value) {
   if (!isPlainObject(value) || value.jsonrpc !== '2.0') return false;
@@ -56,180 +50,183 @@ function isEnvelope(value) {
 }
 
 /**
- * Decode a saved ACP JSONL transcript, preserving the original envelopes and physical line numbers.
- * @access public
- * @param {string} text - Capture containing one JSON-RPC message per nonblank line.
- * @param {{ allowTruncatedTail?: boolean }} [options] - Allow a final nonblank line that cannot be parsed as JSON.
- * @returns {{ events: AcpEvent[], truncated: boolean }} Decoded evidence and whether its final line was skipped.
- * @throws {SyntaxError} A malformed JSON line or invalid envelope, with its one-based line number.
+ * Collect and validate complete JSONL records from one capture.
+ *
+ * @class
+ * @access private
  */
-export function decodeTranscript(text, { allowTruncatedTail = false } = {}) {
-  /** @type {AcpEvent[]} */
-  const events = [];
-  const lines = text.split('\n');
-  let end = lines.length;
-  while (end > 0 && !lines[end - 1].trim()) end--;
+class JsonlCollector {
+  /**
+   * Start with an empty buffer and line count.
+   *
+   * @access private
+   */
+  constructor() {
+    this.buffer = '';
+    this.line = 0;
+    /** @type {AcpEvent[]} */
+    this.events = [];
+    this.truncated = false;
+    /** @type {{ line: number, error: unknown }|null} */
+    this.tailError = null;
+  }
 
-  for (let index = 0; index < end; index++) {
-    if (!lines[index].trim()) continue;
-    const line = index + 1;
+  /**
+   * Add text to the buffer and parse each line that ends in a newline.
+   *
+   * @access private
+   * @param {string} text - New text from the saved file or stream.
+   * @param {boolean} allowTruncatedTail - Whether to wait before rejecting a bad final line.
+   * @returns {void} Stores complete records and keeps the remaining text for the next chunk.
+   */
+  push(text, allowTruncatedTail = false) {
+    this.buffer += text;
+    let newline = this.buffer.indexOf('\n');
+    while (newline !== -1) {
+      const lineText = this.buffer.slice(0, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      this.line++;
+      this.parseLine(lineText, this.line, allowTruncatedTail);
+      newline = this.buffer.indexOf('\n');
+    }
+  }
+
+  /**
+   * Read the last unterminated line and mark an allowed bad tail as truncated.
+   *
+   * @access private
+   * @param {boolean} allowTruncatedTail - Whether to skip one malformed final JSON line.
+   * @returns {{ events: AcpEvent[], truncated: boolean }} The decoded envelopes.
+   */
+  finish(allowTruncatedTail) {
+    if (this.buffer.trim() && this.tailError) this.throwTailError();
+    if (this.tailError && !allowTruncatedTail) this.throwTailError();
+    if (this.buffer.trim()) {
+      const line = this.line + 1;
+      this.line = line;
+      this.parseLine(this.buffer, line, allowTruncatedTail);
+    }
+    if (this.tailError) this.truncated = true;
+    this.buffer = '';
+    return { events: this.events, truncated: this.truncated };
+  }
+
+  /**
+   * Validate one JSONL record and keep its source line.
+   *
+   * @access private
+   * @param {string} text - One physical JSONL record.
+   * @param {number} line - The one-based physical line number.
+   * @param {boolean} allowTruncatedTail - Whether a malformed record may be the final tail.
+   * @returns {void} Adds valid envelopes with their original line number.
+   */
+  parseLine(text, line, allowTruncatedTail) {
+    if (!text.trim()) return;
+    if (this.tailError) this.throwTailError();
     /** @type {unknown} */
     let value;
     try {
-      value = JSON.parse(lines[index]);
+      value = JSON.parse(text);
     } catch (error) {
-      // Only a syntax error at the end can be the interrupted write of a partial capture.
-      if (allowTruncatedTail && line === end) {
-        return { events, truncated: true };
+      if (allowTruncatedTail) {
+        this.tailError = { line, error };
+        return;
       }
       throw new SyntaxError(`invalid events.jsonl at line ${line}`, { cause: error });
     }
     if (!isEnvelope(value)) throw new SyntaxError(`invalid JSON-RPC envelope at line ${line}`);
-    events.push({ line, value });
+    this.events.push({ line, value });
   }
-  return { events, truncated: false };
+
+  /**
+   * Throw the saved malformed-line error.
+   *
+   * @access private
+   * @returns {never} This method always throws.
+   */
+  throwTailError() {
+    const tailError = /** @type {{ line: number, error: unknown }} */ (this.tailError);
+    throw new SyntaxError(`invalid events.jsonl at line ${tailError.line}`, { cause: tailError.error });
+  }
 }
 
 /**
- * Combine ACP tool notifications and filesystem exchanges into one observation per call.
- * In mixed-direction captures an overlapping request id with no direction metadata is ambiguous.
+ * Decode a saved ACP JSONL transcript and keep each physical line number.
+ *
  * @access public
- * @param {Iterable<AcpEvent>} events - Numbered messages in capture order.
- * @returns {ToolCall[]} Observations ordered by their first source line, including unresolved calls.
+ * @param {string} text - One JSON-RPC envelope per nonblank line.
+ * @param {{ allowTruncatedTail?: boolean }} [options] - Allow one malformed final JSON line.
+ * @returns {{ events: AcpEvent[], truncated: boolean }} Decoded envelopes and tail status.
+ * @throws {SyntaxError} A malformed JSON line or invalid envelope, with its one-based line number.
  */
-export function callsFromEvents(events) {
-  /** @type {Map<string, ToolCall>} */
-  const updates = new Map();
-  /** @type {ToolCall[]} */
-  const fileCalls = [];
-  /** @type {Map<RpcId, { count: number, call?: ToolCall }>} */
-  const pending = new Map();
+export function decodeTranscript(text, { allowTruncatedTail = false } = {}) {
+  const collector = new JsonlCollector();
+  collector.push(text, allowTruncatedTail);
+  return collector.finish(allowTruncatedTail);
+}
 
-  for (const { line, value } of events) {
-    const params = isPlainObject(value.params) ? value.params : undefined;
-    const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : undefined;
-    const update = params?.update;
-    if (value.method === 'session/update' && isPlainObject(update)
-      && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
-      && isId(update.toolCallId)) {
-      const key = JSON.stringify([sessionId, update.toolCallId]);
-      const call = updates.get(key) ?? {
-        id: update.toolCallId, line, lines: [], sessionId, paths: [], source: /** @type {const} */ ('tool_call')
-      };
-      call.lines.push(line);
-      if (typeof update.kind === 'string') call.kind = update.kind;
-      if (typeof update.title === 'string') call.title = update.title;
-      if (typeof update.status === 'string') call.status = update.status;
-      if (update.rawInput !== undefined) call.input = update.rawInput;
-      if (update.rawOutput !== undefined) call.output = update.rawOutput;
-      else if (update.content !== undefined) call.output = update.content;
-      const locations = Array.isArray(update.locations) ? update.locations : [];
-      for (const location of locations) {
-        if (isPlainObject(location)) addPath(call, location.path);
+/**
+ * Analyze a saved ACP capture. Strict decoding is the default.
+ *
+ * @access public
+ * @param {string} text - One JSON-RPC envelope per nonblank line.
+ * @param {{ allowTruncatedTail?: boolean, complete?: boolean }} [options] - Decode and capture status options.
+ * @returns {AcpAnalysis} Exchanges, turns, usage, calls, and diagnostics.
+ * @throws {SyntaxError} A malformed JSON line or invalid envelope.
+ */
+export function readAcpTranscript(text, { allowTruncatedTail = false, complete = true } = {}) {
+  const decoded = decodeTranscript(text, { allowTruncatedTail });
+  return analyzeAcpEvents(decoded.events, {
+    complete: complete && !decoded.truncated,
+    truncated: decoded.truncated
+  });
+}
+
+/**
+ * Analyze a capture from text or UTF-8 byte chunks.
+ *
+ * @access public
+ * @param {Iterable<string|Uint8Array>|AsyncIterable<string|Uint8Array>} chunks - Text or byte chunks in capture order.
+ * @param {{ allowTruncatedTail?: boolean, complete?: boolean }} [options] - Capture status options.
+ * @returns {Promise<AcpAnalysis>} The same facts as `readAcpTranscript`.
+ * @throws {SyntaxError} A malformed interior line, invalid envelope, or invalid UTF-8 in a complete capture.
+ */
+export async function readAcpTranscriptChunks(chunks, { allowTruncatedTail = false, complete = true } = {}) {
+  const collector = new JsonlCollector();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let invalidUtf8Tail = false;
+
+  for await (const chunk of chunks) {
+    if (typeof chunk === 'string') {
+      try {
+        collector.push(decoder.decode(), allowTruncatedTail || !complete);
+      } catch (error) {
+        throw new SyntaxError('invalid UTF-8 in ACP transcript', { cause: error });
       }
-      if (isPlainObject(update.rawInput)) {
-        addPath(call, update.rawInput.path);
-        addPath(call, update.rawInput.file_path);
+      collector.push(chunk, allowTruncatedTail || !complete);
+    } else if (chunk instanceof Uint8Array) {
+      try {
+        collector.push(decoder.decode(chunk, { stream: true }), allowTruncatedTail || !complete);
+      } catch (error) {
+        throw new SyntaxError('invalid UTF-8 in ACP transcript', { cause: error });
       }
-      updates.set(key, call);
-    } else if (isId(value.id)) {
-      const exchange = pending.get(value.id);
-      if (value.method === undefined) {
-        if (!exchange) continue;
-        if (exchange.call) {
-          const failed = Object.hasOwn(value, 'error');
-          exchange.call.status = failed ? 'failed' : 'completed';
-          exchange.call.output = failed ? value.error : value.result;
-          exchange.call.lines.push(line);
-        }
-        if (--exchange.count === 0) pending.delete(value.id);
-      } else {
-        const method = value.method;
-        /** @type {ToolCall|undefined} */
-        let call;
-        if (method === 'fs/read_text_file' || method === 'fs/write_text_file') {
-          call = {
-            id: value.id, line, lines: [line], paths: [], input: params, sessionId, source: method,
-            kind: method === 'fs/read_text_file' ? 'read' : 'edit', status: 'pending'
-          };
-          addPath(call, params?.path);
-          fileCalls.push(call);
-        }
-        // A directionless capture cannot distinguish replies to two simultaneous requests with
-        // the same id. Retire both request slots without attributing either response to a tool.
-        if (exchange) {
-          exchange.count++;
-          delete exchange.call;
-        } else {
-          pending.set(value.id, { count: 1, call });
-        }
-      }
+    } else {
+      throw new TypeError('ACP transcript chunks must be strings or Uint8Array values');
     }
   }
 
-  return [...updates.values(), ...fileCalls].sort(
-    /**
-     * Compare observations by their first appearance.
-     * @access private
-     * @param {ToolCall} left - First observation to compare.
-     * @param {ToolCall} right - Second observation to compare.
-     * @returns {number} Line-number difference.
-     */
-    (left, right) => left.line - right.line
-  );
-}
-
-/**
- * Accumulate distinct paths reported across incremental updates.
- * @access private
- * @param {ToolCall} call - Tool observation being assembled.
- * @param {unknown} path - Native path candidate.
- * @returns {void} Adds string paths to the observation in report order.
- */
-function addPath(call, path) {
-  if (typeof path === 'string' && !call.paths.includes(path)) call.paths.push(path);
-}
-
-/**
- * Find the selected model in ACP's configuration option list.
- * @access public
- * @param {unknown} configOptions - The value of the session response's configOptions property.
- * @returns {string|null} Model selection, preferring the standardized model category.
- */
-export function modelFromConfigOptions(configOptions) {
-  if (!Array.isArray(configOptions)) return null;
-  let selected = null;
-  let priority = -1;
-  for (const option of configOptions) {
-    if (option?.type !== 'select' || !nonempty(option.currentValue)) continue;
-    if (option.category !== 'model' && option.id !== 'model') continue;
-    const rank = option.category === 'model' ? (option.id === 'model' ? 2 : 1) : 0;
-    if (rank > priority) {
-      selected = option.currentValue;
-      priority = rank;
-    }
+  try {
+    collector.push(decoder.decode(), allowTruncatedTail || !complete);
+  } catch (error) {
+    if (allowTruncatedTail || !complete) invalidUtf8Tail = true;
+    else throw new SyntaxError('invalid UTF-8 in ACP transcript', { cause: error });
   }
-  return selected;
-}
-
-/**
- * Read the current model from modern or legacy ACP session results.
- * @access public
- * @param {unknown} result - A decoded session response's result.
- * @returns {string|null} Reported current model, or null if absent.
- */
-export function modelFromSessionResult(result) {
-  if (!isPlainObject(result)) return null;
-  const currentModelId = isPlainObject(result.models) ? result.models.currentModelId : undefined;
-  return modelFromConfigOptions(result.configOptions) ?? (nonempty(currentModelId) ? currentModelId : null);
-}
-
-/**
- * Distinguish a reported identifier from a blank field.
- * @access private
- * @param {unknown} value - Candidate identifier.
- * @returns {value is string} Whether the value contains a non-whitespace character.
- */
-function nonempty(value) {
-  return typeof value === 'string' && value.trim().length > 0;
+  const decoded = collector.finish(allowTruncatedTail || !complete);
+  const truncated = decoded.truncated || invalidUtf8Tail;
+  const result = analyzeAcpEvents(decoded.events, {
+    complete: complete && !truncated,
+    truncated
+  });
+  if (invalidUtf8Tail) result.diagnostics.unshift({ code: 'TRUNCATED_UTF8_TAIL' });
+  return result;
 }
